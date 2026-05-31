@@ -125,6 +125,44 @@ def fetch_revenue_centers(*, company_id):
         return []
 
 
+# FIC v2 paginates every list endpoint (1-based pages) and returns last_page /
+# total in the response body. Reading only the first page silently truncates the
+# result — the defect this guards against. Cap the number of pages we will walk so
+# a pathological account can't trigger thousands of round-trips; if we hit the cap
+# the caller surfaces truncated=True instead of returning a partial list as total.
+MAX_LIST_PAGES = 100
+
+
+def fetch_all_pages(list_fn, **kwargs):
+    """Walk every page of a FIC v2 paginated list endpoint and concatenate `data`.
+
+    `list_fn` is the generated client method (e.g. ``issued_api.list_issued_documents``)
+    and must accept a ``page`` keyword. Returns ``(items, meta)`` where ``items`` is
+    the concatenated list of raw model objects across all pages and ``meta`` is
+    ``{"total", "last_page", "returned_count", "truncated"}`` so callers can expose
+    pagination state and detect truncation instead of mistaking a partial page for
+    the full set."""
+    kwargs.setdefault("per_page", 100)
+    first = list_fn(page=1, **kwargs)
+    items = list(first.data or [])
+    last_page = getattr(first, "last_page", 1) or 1
+    total = getattr(first, "total", None)
+    truncated = False
+    capped = min(last_page, MAX_LIST_PAGES)
+    for page in range(2, capped + 1):
+        resp = list_fn(page=page, **kwargs)
+        items.extend(resp.data or [])
+    if last_page > MAX_LIST_PAGES:
+        truncated = True
+    meta = {
+        "total": total if total is not None else len(items),
+        "last_page": last_page,
+        "returned_count": len(items),
+        "truncated": truncated,
+    }
+    return items, meta
+
+
 def build_entity_from_client(client_id, client_data=None):
     if not client_data:
         client_data = get_client_by_id(client_id)
@@ -283,7 +321,7 @@ async def list_tools():
     return [
         Tool(
             name="list_invoices",
-            description="Lista documenti emessi. Parametri: year (int), month (int opzionale), query (str opzionale), type (str opzionale: invoice, credit_note, proforma, self_own_invoice, self_supplier_invoice — default: invoice)",
+            description="Lista documenti emessi (tutte le pagine FIC vengono lette e concatenate). Parametri: year (int), month (int opzionale), query (str opzionale), type (str opzionale: invoice, credit_note, proforma, self_own_invoice, self_supplier_invoice — default: invoice). Ritorna un oggetto {count, total, returned_count, last_page, truncated, invoices[]}: total è il totale lato FIC, truncated=true segnala un risultato parziale.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -322,7 +360,7 @@ async def list_tools():
         ),
         Tool(
             name="list_clients",
-            description="Lista clienti",
+            description="Lista clienti (tutte le pagine FIC lette e concatenate). Ritorna {count, total, returned_count, last_page, truncated, clients[]}.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -581,7 +619,7 @@ async def list_tools():
         ),
         Tool(
             name="list_received_documents",
-            description="Lista fatture PASSIVE (ricevute dai fornitori, incl. autofatture ricevute). Parametri: year, month (opzionale), type (opzionale: expense, passive_credit_note, passive_delivery_note, self_invoice)",
+            description="Lista fatture PASSIVE (ricevute dai fornitori, incl. autofatture ricevute; tutte le pagine FIC lette e concatenate). Parametri: year, month (opzionale), type (opzionale: expense, passive_credit_note, passive_delivery_note, self_invoice). Ritorna {count, total, returned_count, last_page, truncated, documents[]}.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -673,11 +711,12 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else 29
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
 
-            response = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type=doc_type, q=q, per_page=100, fieldset="detailed"
+            docs, meta = fetch_all_pages(
+                issued_api.list_issued_documents,
+                company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
             )
             invoices = []
-            for doc in (response.data or []):
+            for doc in docs:
                 d = doc.to_dict()
                 inv = {
                     "id": d.get("id"),
@@ -695,7 +734,15 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     if query.lower() not in search_text:
                         continue
                 invoices.append(inv)
-            return [TextContent(type="text", text=json.dumps(invoices, indent=2, ensure_ascii=False))]
+            result = {
+                "count": len(invoices),
+                "total": meta["total"],
+                "returned_count": meta["returned_count"],
+                "last_page": meta["last_page"],
+                "truncated": meta["truncated"],
+                "invoices": invoices,
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "get_invoice":
             doc_id = arguments["document_id"]
@@ -765,9 +812,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "list_clients":
             query = arguments.get("query")
-            response = clients_api.list_clients(company_id=COMPANY_ID, per_page=100)
+            raw_clients, meta = fetch_all_pages(
+                clients_api.list_clients, company_id=COMPANY_ID
+            )
             clients = []
-            for c in (response.data or []):
+            for c in raw_clients:
                 cd = c.to_dict()
                 client = {"id": cd.get("id"), "name": cd.get("name"),
                           "vat": cd.get("vat_number"), "tax_code": cd.get("tax_code"),
@@ -775,7 +824,15 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if query and query.lower() not in (client['name'] or '').lower():
                     continue
                 clients.append(client)
-            return [TextContent(type="text", text=json.dumps(clients, indent=2, ensure_ascii=False))]
+            result = {
+                "count": len(clients),
+                "total": meta["total"],
+                "returned_count": meta["returned_count"],
+                "last_page": meta["last_page"],
+                "truncated": meta["truncated"],
+                "clients": clients,
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "get_company_info":
             response = companies_api.get_company_info(company_id=COMPANY_ID)
@@ -1310,11 +1367,12 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             if month:
                 last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else 29
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
-            response = received_api.list_received_documents(
-                company_id=COMPANY_ID, type=doc_type, q=q, per_page=100, fieldset="detailed"
+            raw_docs, meta = fetch_all_pages(
+                received_api.list_received_documents,
+                company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
             )
             docs = []
-            for doc in (response.data or []):
+            for doc in raw_docs:
                 d = doc.to_dict()
                 supplier_name = d.get('entity', {}).get('name', '') if d.get('entity') else ''
                 desc = d.get('description', '') or ''
@@ -1328,24 +1386,34 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if d.get("rc_center"):
                     entry["cost_center"] = d["rc_center"]
                 docs.append(entry)
-            return [TextContent(type="text", text=json.dumps(docs, indent=2, ensure_ascii=False))]
+            result = {
+                "count": len(docs),
+                "total": meta["total"],
+                "returned_count": meta["returned_count"],
+                "last_page": meta["last_page"],
+                "truncated": meta["truncated"],
+                "documents": docs,
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "get_situation":
             year = arguments.get("year", datetime.now().year)
             client_filter = (arguments.get("client_name") or "").lower().strip()
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
 
-            emesse_resp = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="invoice", q=q, per_page=100, fieldset="detailed"
+            emesse_docs, _ = fetch_all_pages(
+                issued_api.list_issued_documents,
+                company_id=COMPANY_ID, type="invoice", q=q, fieldset="detailed"
             )
-            ndc_resp = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="credit_note", q=q, per_page=100, fieldset="detailed"
+            ndc_docs, _ = fetch_all_pages(
+                issued_api.list_issued_documents,
+                company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed"
             )
 
             totale_fatturato = totale_incassato = totale_ndc = 0
             fatture_non_pagate = []
 
-            for doc in (emesse_resp.data or []):
+            for doc in emesse_docs:
                 d = doc.to_dict()
                 client_name = d.get('entity', {}).get('name', '') if d.get('entity') else ''
                 if client_filter and client_filter not in client_name.lower():
@@ -1363,7 +1431,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                             "due_date": str(p.get('due_date', ''))
                         })
 
-            for doc in (ndc_resp.data or []):
+            for doc in ndc_docs:
                 d = doc.to_dict()
                 client_name = d.get('entity', {}).get('name', '') if d.get('entity') else ''
                 if client_filter and client_filter not in client_name.lower():
@@ -1374,12 +1442,13 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
             totale_costi = 0
             if not client_filter:
-                ricevute_resp = received_api.list_received_documents(
-                    company_id=COMPANY_ID, type="expense", q=q, per_page=100, fieldset="detailed"
+                ricevute_docs, _ = fetch_all_pages(
+                    received_api.list_received_documents,
+                    company_id=COMPANY_ID, type="expense", q=q, fieldset="detailed"
                 )
                 totale_costi = sum(
                     d.to_dict().get('amount_gross') or d.to_dict().get('amount_net') or 0
-                    for d in (ricevute_resp.data or [])
+                    for d in ricevute_docs
                 )
 
             fatture_non_pagate.sort(key=lambda x: x.get('due_date', ''))
@@ -1400,17 +1469,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         elif name == "check_numeration":
             year = arguments.get("year", datetime.now().year)
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
-            response = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="invoice", q=q, per_page=100
+            raw_docs, _ = fetch_all_pages(
+                issued_api.list_issued_documents,
+                company_id=COMPANY_ID, type="invoice", q=q
             )
-            docs = [d.to_dict() for d in (response.data or [])]
-            total_pages = getattr(response, 'last_page', 1) or 1
-            if total_pages > 1:
-                for page in range(2, total_pages + 1):
-                    page_resp = issued_api.list_issued_documents(
-                        company_id=COMPANY_ID, type="invoice", q=q, per_page=100, page=page
-                    )
-                    docs.extend([d.to_dict() for d in (page_resp.data or [])])
+            docs = [d.to_dict() for d in raw_docs]
             if not docs:
                 return [TextContent(type="text", text=json.dumps({
                     "year": year, "status": "Nessuna fattura trovata per questo anno"

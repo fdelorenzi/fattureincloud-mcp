@@ -29,9 +29,18 @@ def server_module(tmp_path, monkeypatch):
     return importlib.import_module("server")
 
 
-def _list_response(items):
+def _list_response(items, *, last_page=1, total=None):
+    """A single page of a FIC list response.
+
+    `fetch_all_pages` reads `last_page`/`total` off the response, so they must be
+    real ints (a bare MagicMock attribute would break the `range`/`min` math)."""
     resp = MagicMock()
-    resp.data = list(items) if items is not None else None
+    data = list(items) if items is not None else None
+    resp.data = data
+    resp.last_page = last_page
+    resp.per_page = 100
+    resp.current_page = 1
+    resp.total = total if total is not None else (len(data) if data else 0)
     return resp
 
 

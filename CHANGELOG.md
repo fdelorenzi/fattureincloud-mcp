@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- FIX: i tool `list` leggevano solo la **prima pagina** della risposta FIC e scartavano i metadati di paginazione, restituendo risultati troncati senza segnalarlo (es. `self_supplier_invoice` 2025 → 91 record su 187 reali). L'API v2 pagina ogni lista (pagine a base 1) ed espone `last_page`/`total` nel body. Nuovo helper `fetch_all_pages` che cicla da pagina 1 a `last_page` concatenando tutti i `data`. Applicato a `list_invoices`, `list_received_documents`, `list_clients` e ai conteggi di `get_situation` (che prima sottostimava silenziosamente fatturato e costi). I tool `list` ora ritornano un oggetto con `total`, `returned_count`, `last_page` e un flag `truncated` (true solo se si supera il cap di sicurezza `MAX_LIST_PAGES`) invece di un array nudo, così un risultato parziale è rilevabile.
 - NEW: Autofatture (self-invoice) come tipi di documento.
   - `create_self_own_invoice` — autofattura propria (`self_own_invoice`); se `client_id` è omesso l'intestatario è la propria azienda (entità costruita dai dati azienda). Documento elettronico (e_invoice) inviabile allo SDI. Scope OAuth richiesto: `issued_documents.self_invoices`.
   - `create_self_supplier_invoice` — autofattura per fornitore (`self_supplier_invoice`). Scope OAuth richiesto: `issued_documents.self_invoices`.
