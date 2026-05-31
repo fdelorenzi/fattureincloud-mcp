@@ -166,12 +166,40 @@ def build_items_list(items_data, negate=False):
     return items_list
 
 
+def get_company_entity():
+    """Build a document entity representing the user's own company.
+
+    Used for autofatture proprie (`self_own_invoice`) where the issuer is also
+    the recipient and no external counterparty client_id is supplied."""
+    try:
+        data = companies_api.get_company_info(company_id=COMPANY_ID).data.to_dict()
+    except Exception:
+        return None
+    return {
+        "name": data.get("name", ""),
+        "vat_number": data.get("vat_number", ""),
+        "tax_code": data.get("tax_code", ""),
+        "country": data.get("country", "Italia"),
+    }
+
+
 def build_issued_document(doc_type, client_id, items_data, date_str, payment_days,
                           visible_subject, negate_prices=False, source_invoice_id=None,
                           revenue_center=None):
-    client_data = get_client_by_id(client_id)
-    if not client_data:
-        return None, f"Cliente con ID {client_id} non trovato"
+    # Self-invoices ("autofattura propria") may target the company itself: when no
+    # counterparty client_id is supplied, build the entity from the company registry.
+    if client_id:
+        client_data = get_client_by_id(client_id)
+        if not client_data:
+            return None, f"Cliente con ID {client_id} non trovato"
+        entity = build_entity_from_client(client_id, client_data)
+    elif doc_type == "self_own_invoice":
+        entity = get_company_entity()
+        if not entity:
+            return None, "Impossibile recuperare i dati dell'azienda per l'autofattura propria"
+        client_data = {"name": entity.get("name")}
+    else:
+        return None, "client_id obbligatorio per questo tipo di documento"
 
     if revenue_center:
         known = fetch_revenue_centers(company_id=COMPANY_ID)
@@ -181,7 +209,6 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
                 f"Disponibili: {known}. Crearli da web FIC (Impostazioni → Centri di costo/ricavo)."
             )
 
-    entity = build_entity_from_client(client_id, client_data)
     items_list = build_items_list(items_data, negate=False)
 
     invoice_date = datetime.strptime(date_str, "%Y-%m-%d")
@@ -208,7 +235,7 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
 
     if revenue_center:
         body_data["rc_center"] = revenue_center
-    if doc_type in ("invoice", "credit_note"):
+    if doc_type in ("invoice", "credit_note", "self_own_invoice", "self_supplier_invoice"):
         body_data["e_invoice"] = True
         body_data["ei_data"] = {"payment_method": "MP05"}
     if source_invoice_id:
@@ -256,14 +283,14 @@ async def list_tools():
     return [
         Tool(
             name="list_invoices",
-            description="Lista documenti emessi. Parametri: year (int), month (int opzionale), query (str opzionale), type (str opzionale: invoice, credit_note, proforma — default: invoice)",
+            description="Lista documenti emessi. Parametri: year (int), month (int opzionale), query (str opzionale), type (str opzionale: invoice, credit_note, proforma, self_own_invoice, self_supplier_invoice — default: invoice)",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "year": {"type": "integer", "description": "Anno (es. 2024)"},
                     "month": {"type": "integer", "description": "Mese 1-12 (opzionale)"},
                     "query": {"type": "string", "description": "Filtro testuale (opzionale)"},
-                    "type": {"type": "string", "description": "Tipo documento: invoice (default), credit_note, proforma"}
+                    "type": {"type": "string", "description": "Tipo documento: invoice (default), credit_note, proforma, self_own_invoice, self_supplier_invoice"}
                 },
                 "required": ["year"]
             },
@@ -271,7 +298,7 @@ async def list_tools():
         ),
         Tool(
             name="get_invoice",
-            description="Dettaglio documento per ID (fattura, NDC, proforma)",
+            description="Dettaglio documento per ID (fattura, NDC, proforma, autofattura). Funziona con qualsiasi tipo di documento emesso.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -363,6 +390,40 @@ async def list_tools():
                 "type": "object",
                 "properties": {
                     "client_id": {"type": "integer", "description": "ID cliente"},
+                    "items": {"type": "array", "items": item_schema},
+                    "date": {"type": "string", "description": "Data YYYY-MM-DD (default: oggi)"},
+                    "payment_days": {"type": "integer", "description": "Giorni pagamento (default: 30)"},
+                    "visible_subject": {"type": "string", "description": "Oggetto visibile"},
+                    "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, deve esistere — vedi list_cost_centers)"}
+                },
+                "required": ["client_id", "items"]
+            },
+            annotations=_ann(),
+        ),
+        Tool(
+            name="create_self_own_invoice",
+            description="Crea autofattura propria (self_own_invoice, bozza) — l'azienda figura sia come emittente sia come destinatario (autoconsumo, splafonamento, reverse charge). Se client_id è omesso, l'intestatario è la propria azienda. Documento elettronico inviabile allo SDI. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire. Richiede scope OAuth issued_documents.self_invoices.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "client_id": {"type": "integer", "description": "ID controparte (opzionale; default: propria azienda)"},
+                    "items": {"type": "array", "items": item_schema},
+                    "date": {"type": "string", "description": "Data YYYY-MM-DD (default: oggi)"},
+                    "payment_days": {"type": "integer", "description": "Giorni pagamento (default: 30)"},
+                    "visible_subject": {"type": "string", "description": "Oggetto visibile"},
+                    "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, deve esistere — vedi list_cost_centers)"}
+                },
+                "required": ["items"]
+            },
+            annotations=_ann(),
+        ),
+        Tool(
+            name="create_self_supplier_invoice",
+            description="Crea autofattura per fornitore (self_supplier_invoice, bozza) — l'azienda figura come cliente e la controparte come fornitore. Documento elettronico inviabile allo SDI. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire. Richiede scope OAuth issued_documents.self_invoices.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "client_id": {"type": "integer", "description": "ID della controparte (fornitore) registrata in anagrafica"},
                     "items": {"type": "array", "items": item_schema},
                     "date": {"type": "string", "description": "Data YYYY-MM-DD (default: oggi)"},
                     "payment_days": {"type": "integer", "description": "Giorni pagamento (default: 30)"},
@@ -520,13 +581,13 @@ async def list_tools():
         ),
         Tool(
             name="list_received_documents",
-            description="Lista fatture PASSIVE (ricevute dai fornitori). Parametri: year, month (opzionale), type (opzionale: expense, credit_note)",
+            description="Lista fatture PASSIVE (ricevute dai fornitori, incl. autofatture ricevute). Parametri: year, month (opzionale), type (opzionale: expense, passive_credit_note, passive_delivery_note, self_invoice)",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "year": {"type": "integer", "description": "Anno"},
                     "month": {"type": "integer", "description": "Mese 1-12 (opzionale)"},
-                    "type": {"type": "string", "description": "Tipo: expense, credit_note (default: expense)"},
+                    "type": {"type": "string", "description": "Tipo: expense (default), passive_credit_note, passive_delivery_note, self_invoice"},
                     "query": {"type": "string", "description": "Filtro testuale (opzionale)"}
                 },
                 "required": ["year"]
@@ -565,7 +626,7 @@ async def list_tools():
         ),
         Tool(
             name="get_received_document",
-            description="Dettaglio fattura passiva (ricevuta da fornitore) per ID. Read-only.",
+            description="Dettaglio documento ricevuto per ID (fattura passiva, NDC passiva, autofattura ricevuta). Funziona con qualsiasi tipo di documento ricevuto. Read-only.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -577,13 +638,13 @@ async def list_tools():
         ),
         Tool(
             name="create_received_document",
-            description="Crea documento passivo (fattura ricevuta o NDC ricevuta) registrando una spesa. IMPORTANTE: Chiedere conferma all'utente prima di eseguire.",
+            description="Crea documento passivo (spesa/fattura ricevuta, NDC passiva, autofattura ricevuta) registrando una spesa. L'autofattura ricevuta (self_invoice) richiede lo scope OAuth received_documents. IMPORTANTE: Chiedere conferma all'utente prima di eseguire.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "supplier_name": {"type": "string", "description": "Nome/Ragione sociale del fornitore"},
                     "supplier_vat_number": {"type": "string", "description": "Partita IVA del fornitore (opzionale)"},
-                    "type": {"type": "string", "description": "Tipo: expense (default) o credit_note"},
+                    "type": {"type": "string", "description": "Tipo: expense (default), passive_credit_note, passive_delivery_note, self_invoice"},
                     "date": {"type": "string", "description": "Data documento YYYY-MM-DD (default: oggi)"},
                     "amount_net": {"type": "number", "description": "Importo netto"},
                     "amount_vat": {"type": "number", "description": "Importo IVA"},
@@ -795,6 +856,36 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             if error:
                 return [TextContent(type="text", text=json.dumps({"success": False, "error": error}, ensure_ascii=False))]
             result["message"] = f"Fattura #{result['number']} creata come bozza. SDI: {result['ei_code']}. Usa send_to_sdi per inviarla."
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "create_self_own_invoice":
+            result, error = build_issued_document(
+                doc_type="self_own_invoice",
+                client_id=arguments.get("client_id"),
+                items_data=arguments["items"],
+                date_str=arguments.get("date", datetime.now().strftime("%Y-%m-%d")),
+                payment_days=arguments.get("payment_days", 30),
+                visible_subject=arguments.get("visible_subject", ""),
+                revenue_center=arguments.get("revenue_center"),
+            )
+            if error:
+                return [TextContent(type="text", text=json.dumps({"success": False, "error": error}, ensure_ascii=False))]
+            result["message"] = f"Autofattura propria #{result['number']} creata come bozza. SDI: {result['ei_code']}. Usa send_to_sdi per inviarla."
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "create_self_supplier_invoice":
+            result, error = build_issued_document(
+                doc_type="self_supplier_invoice",
+                client_id=arguments["client_id"],
+                items_data=arguments["items"],
+                date_str=arguments.get("date", datetime.now().strftime("%Y-%m-%d")),
+                payment_days=arguments.get("payment_days", 30),
+                visible_subject=arguments.get("visible_subject", ""),
+                revenue_center=arguments.get("revenue_center"),
+            )
+            if error:
+                return [TextContent(type="text", text=json.dumps({"success": False, "error": error}, ensure_ascii=False))]
+            result["message"] = f"Autofattura per fornitore #{result['number']} creata come bozza. SDI: {result['ei_code']}. Usa send_to_sdi per inviarla."
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "create_credit_note":
@@ -1399,6 +1490,14 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "create_received_document":
+            doc_type = arguments.get("type", "expense")
+            valid_received_types = ("expense", "passive_credit_note", "passive_delivery_note", "self_invoice")
+            if doc_type not in valid_received_types:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"type '{doc_type}' non valido. Valori ammessi: {list(valid_received_types)}."
+                }, ensure_ascii=False))]
+
             cost_center = arguments.get("cost_center")
             if cost_center:
                 known = fetch_cost_centers(company_id=COMPANY_ID)
@@ -1408,7 +1507,6 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         "error": f"cost_center '{cost_center}' non esiste. Disponibili: {known}."
                     }, ensure_ascii=False))]
 
-            doc_type = arguments.get("type", "expense")
             date_str = arguments.get("date", datetime.now().strftime("%Y-%m-%d"))
             amount_net = arguments["amount_net"]
             amount_vat = arguments.get("amount_vat", 0)

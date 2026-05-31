@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- NEW: Autofatture (self-invoice) come tipi di documento.
+  - `create_self_own_invoice` — autofattura propria (`self_own_invoice`); se `client_id` è omesso l'intestatario è la propria azienda (entità costruita dai dati azienda). Documento elettronico (e_invoice) inviabile allo SDI. Scope OAuth richiesto: `issued_documents.self_invoices`.
+  - `create_self_supplier_invoice` — autofattura per fornitore (`self_supplier_invoice`). Scope OAuth richiesto: `issued_documents.self_invoices`.
+  - Autofattura ricevuta (`self_invoice`) supportata da `create_received_document` (scope `received_documents`).
+  - `list_invoices` / `list_received_documents` accettano i nuovi `type`; `get_invoice` / `get_received_document` funzionano già per qualsiasi tipo.
+- CHANGE: `create_received_document` valida ora il parametro `type` contro l'enum `ReceivedDocumentType` (`expense`, `passive_credit_note`, `passive_delivery_note`, `self_invoice`); le descrizioni dei tool documenti ricevuti riportano i valori corretti (prima indicavano erroneamente `credit_note`).
+
 ## v2.0.0
 - FIX: `list_cost_centers` and `revenue_center` / `cost_center` validation now correctly query the right FIC API endpoint. FIC exposes cost centers and revenue centers as **two separate registries** (`/info/cost_centers` and `/info/revenue_centers`); the previous implementation only queried `/info/cost_centers`, which silently broke `revenue_center` validation on every issued document tool when the account had only revenue centers configured (the common case). Fix: two internal cached fetchers (`fetch_cost_centers`, `fetch_revenue_centers`), the `list_cost_centers` MCP tool returns their deduplicated union (matching the FIC UI "Analisi centri c/r" view), and validation on document mutations is type-specific (issued documents validate `revenue_center` against revenue_centers; received documents validate `cost_center` against cost_centers).
 - NEW: MCPB bundle for Claude Desktop one-click installation. Distributable artifact `dist/fattureincloud.mcpb` produced by `scripts/build.sh`. Same 23 tools as v1.9.0, no behavioral changes for users.

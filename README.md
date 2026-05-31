@@ -10,7 +10,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 
 > ⚠️ **Unofficial integration.** Not affiliated with, endorsed by, or sponsored by TeamSystem S.p.A., owner of the FattureInCloud trademark. The trademark is used here for descriptive purposes only.
 
-## Features (23 tools)
+## Features (25 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -22,6 +22,8 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `create_client` | Create a new client |
 | `update_client` | Update an existing client |
 | `create_invoice` | Create a draft invoice (optional `revenue_center`) |
+| `create_self_own_invoice` | Create a draft autofattura propria (`self_own_invoice`); defaults to the own company if no `client_id`. Scope `issued_documents.self_invoices` |
+| `create_self_supplier_invoice` | Create a draft autofattura per fornitore (`self_supplier_invoice`). Scope `issued_documents.self_invoices` |
 | `create_credit_note` | Create a draft credit note (optional `revenue_center`) |
 | `create_proforma` | Create a draft proforma (optional `revenue_center`) |
 | `convert_proforma_to_invoice` | Convert a proforma into a draft electronic invoice (optional `revenue_center`) |
@@ -31,9 +33,9 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `send_to_sdi` | Send invoice / credit note to the Italian e-invoice system (SDI) |
 | `get_invoice_status` | E-invoice status for a document |
 | `send_email` | Send a courtesy copy by email |
-| `list_received_documents` | List supplier documents (exposes `cost_center` when present) |
+| `list_received_documents` | List supplier documents incl. received self-invoices (exposes `cost_center` when present) |
 | `get_received_document` | Full detail of a received document by ID |
-| `create_received_document` | Create a passive document / expense (optional `cost_center`) |
+| `create_received_document` | Create a passive document / expense / received self-invoice (`type=self_invoice`, optional `cost_center`) |
 | `list_cost_centers` | List configured cost / revenue centers |
 | `get_situation` | Yearly dashboard: net revenue, collected, outstanding, costs, margin |
 | `check_numeration` | Verify invoice numbering continuity |

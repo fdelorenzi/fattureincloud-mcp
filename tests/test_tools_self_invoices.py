@@ -1,0 +1,179 @@
+"""Tests for self-invoice (autofattura) support.
+
+Covers the two issued self-invoice write tools (`create_self_own_invoice`,
+`create_self_supplier_invoice`), the received `self_invoice` type, and that the
+list tools forward the self-invoice `type` to the SDK.
+"""
+
+import asyncio
+import importlib
+import json
+import sys
+
+import pytest
+from unittest.mock import MagicMock, patch
+
+
+@pytest.fixture
+def server_module(tmp_path, monkeypatch):
+    monkeypatch.setenv("FIC_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("FIC_CACHE_DISABLED", raising=False)
+    monkeypatch.setenv("FIC_ACCESS_TOKEN", "test_token")
+    monkeypatch.setenv("FIC_COMPANY_ID", "100")
+    monkeypatch.setenv("FIC_SENDER_EMAIL", "test@example.invalid")
+
+    for mod in ("server", "cache"):
+        if mod in sys.modules:
+            del sys.modules[mod]
+
+    return importlib.import_module("server")
+
+
+def _list_response(items):
+    resp = MagicMock()
+    resp.data = list(items) if items is not None else None
+    return resp
+
+
+def _obj_response(obj_dict):
+    resp = MagicMock()
+    resp.data = MagicMock()
+    resp.data.to_dict.return_value = obj_dict
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Issued self-invoices
+# ---------------------------------------------------------------------------
+
+def test_create_self_own_invoice_uses_company_entity_when_no_client(server_module):
+    """self_own_invoice without client_id derives the entity from company info
+    and is flagged as an electronic document (e_invoice + ei_data)."""
+    server = server_module
+    captured = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return _obj_response({"id": 99, "number": 7, "type": "self_own_invoice", "date": "2026-05-31"})
+
+    company = _obj_response({"name": "Mia Azienda Srl", "vat_number": "IT123", "tax_code": "TC1", "country": "Italia"})
+
+    with patch.object(server.companies_api, "get_company_info", return_value=company), \
+         patch.object(server.issued_api, "create_issued_document", side_effect=_capture):
+        out = asyncio.run(server.call_tool("create_self_own_invoice", {
+            "items": [{"name": "Autoconsumo", "qty": 1, "net_price": 100, "vat_rate": 22}],
+        }))
+
+    result = json.loads(out[0].text)
+    assert result["success"] is True
+    assert result["type"] == "self_own_invoice"
+
+    body = captured["create_issued_document_request"]["data"]
+    assert body["type"] == "self_own_invoice"
+    assert body["entity"]["name"] == "Mia Azienda Srl"
+    assert body["e_invoice"] is True
+    assert body["ei_data"]["payment_method"] == "MP05"
+
+
+def test_create_self_supplier_invoice_uses_counterparty_entity(server_module):
+    server = server_module
+    captured = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return _obj_response({"id": 100, "number": 8, "type": "self_supplier_invoice", "date": "2026-05-31"})
+
+    fake_client = _obj_response({"id": 5, "name": "Fornitore Spa", "ei_code": "ABCDEFG", "certified_email": ""})
+
+    with patch.object(server.clients_api, "get_client", return_value=fake_client), \
+         patch.object(server.issued_api, "create_issued_document", side_effect=_capture):
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "client_id": 5,
+            "items": [{"name": "Reverse charge", "qty": 1, "net_price": 200, "vat_rate": 22}],
+        }))
+
+    result = json.loads(out[0].text)
+    assert result["success"] is True
+    assert result["type"] == "self_supplier_invoice"
+
+    body = captured["create_issued_document_request"]["data"]
+    assert body["type"] == "self_supplier_invoice"
+    assert body["entity"]["name"] == "Fornitore Spa"
+    assert body["e_invoice"] is True
+
+
+def test_self_own_invoice_revenue_center_validation(server_module):
+    """revenue_center validation still applies to self-invoices."""
+    server = server_module
+    company = _obj_response({"name": "Mia Azienda Srl", "vat_number": "IT123", "tax_code": "TC1", "country": "Italia"})
+
+    with patch.object(server.info_api, "list_cost_centers", return_value=_list_response(["CostOnly"])), \
+         patch.object(server.info_api, "list_revenue_centers", return_value=_list_response(["RevenueOnly"])), \
+         patch.object(server.companies_api, "get_company_info", return_value=company), \
+         patch.object(server.issued_api, "create_issued_document",
+                      return_value=_obj_response({"id": 1, "number": 1, "date": "2026-05-31"})):
+
+        good = asyncio.run(server.call_tool("create_self_own_invoice", {
+            "items": [{"name": "X", "qty": 1, "net_price": 10, "vat_rate": 22}],
+            "revenue_center": "RevenueOnly",
+        }))
+        assert json.loads(good[0].text)["success"] is True
+
+        bad = asyncio.run(server.call_tool("create_self_own_invoice", {
+            "items": [{"name": "X", "qty": 1, "net_price": 10, "vat_rate": 22}],
+            "revenue_center": "CostOnly",
+        }))
+        bad_payload = json.loads(bad[0].text)
+        assert bad_payload["success"] is False
+        assert "CostOnly" in bad_payload["error"]
+
+
+def test_list_invoices_forwards_self_invoice_type(server_module):
+    server = server_module
+    with patch.object(server.issued_api, "list_issued_documents", return_value=_list_response([])) as m:
+        asyncio.run(server.call_tool("list_invoices", {"year": 2026, "type": "self_own_invoice"}))
+    assert m.call_args.kwargs["type"] == "self_own_invoice"
+
+
+# ---------------------------------------------------------------------------
+# Received self-invoice
+# ---------------------------------------------------------------------------
+
+def test_create_received_document_accepts_self_invoice(server_module):
+    server = server_module
+    captured = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return _obj_response({"id": 55, "type": "self_invoice", "amount_gross": 122})
+
+    with patch.object(server.received_api, "create_received_document", side_effect=_capture):
+        out = asyncio.run(server.call_tool("create_received_document", {
+            "supplier_name": "Fornitore Estero",
+            "type": "self_invoice",
+            "amount_net": 100,
+            "amount_vat": 22,
+        }))
+
+    result = json.loads(out[0].text)
+    assert result["success"] is True
+    assert captured["create_received_document_request"]["data"]["type"] == "self_invoice"
+
+
+def test_create_received_document_rejects_invalid_type(server_module):
+    server = server_module
+    out = asyncio.run(server.call_tool("create_received_document", {
+        "supplier_name": "X",
+        "type": "not_a_real_type",
+        "amount_net": 10,
+    }))
+    result = json.loads(out[0].text)
+    assert result["success"] is False
+    assert "non valido" in result["error"]
+
+
+def test_list_received_documents_forwards_self_invoice_type(server_module):
+    server = server_module
+    with patch.object(server.received_api, "list_received_documents", return_value=_list_response([])) as m:
+        asyncio.run(server.call_tool("list_received_documents", {"year": 2026, "type": "self_invoice"}))
+    assert m.call_args.kwargs["type"] == "self_invoice"
