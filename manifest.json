@@ -76,7 +76,7 @@
     {"name": "create_client", "description": "Create a new client in the registry."},
     {"name": "update_client", "description": "Update an existing client. Only the fields passed are modified."},
     {"name": "create_invoice", "description": "Create a draft invoice with automatic SDI code lookup. Optional revenue_center."},
-    {"name": "create_self_own_invoice", "description": "Create a draft autofattura propria (self_own_invoice). Defaults to the own company as recipient when no client_id is given. Requires the issued_documents.self_invoices OAuth scope."},
+    {"name": "create_self_own_invoice", "description": "Create a draft autofattura propria (self_own_invoice). client_id must point to the company's own registry entry, which supplies the VAT / tax code the e-invoice requires. Requires the issued_documents.self_invoices OAuth scope."},
     {"name": "create_self_supplier_invoice", "description": "Create a draft autofattura per fornitore (self_supplier_invoice). Requires the issued_documents.self_invoices OAuth scope."},
     {"name": "create_credit_note", "description": "Create a draft credit note. Positive amounts in input, negated automatically. Optional revenue_center."},
     {"name": "create_proforma", "description": "Create a draft proforma (cannot be sent to SDI). Optional revenue_center."},

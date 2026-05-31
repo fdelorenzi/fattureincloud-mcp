@@ -55,9 +55,10 @@ def _obj_response(obj_dict):
 # Issued self-invoices
 # ---------------------------------------------------------------------------
 
-def test_create_self_own_invoice_uses_company_entity_when_no_client(server_module):
-    """self_own_invoice without client_id derives the entity from company info
-    and is flagged as an electronic document (e_invoice + ei_data)."""
+def test_create_self_own_invoice_builds_entity_with_fiscal_data(server_module):
+    """self_own_invoice points client_id at the company's own anagrafica; the
+    entity must carry real fiscal data (vat_number / tax_code) — these are what
+    SDI requires — and the document is flagged electronic (e_invoice + ei_data)."""
     server = server_module
     captured = {}
 
@@ -65,11 +66,15 @@ def test_create_self_own_invoice_uses_company_entity_when_no_client(server_modul
         captured.update(kwargs)
         return _obj_response({"id": 99, "number": 7, "type": "self_own_invoice", "date": "2026-05-31"})
 
-    company = _obj_response({"name": "Mia Azienda Srl", "vat_number": "IT123", "tax_code": "TC1", "country": "Italia"})
+    own_company = _obj_response({
+        "id": 42, "name": "Mia Azienda Srl", "vat_number": "IT12345678901",
+        "tax_code": "MIAZND80A01H501X", "ei_code": "ABCDEFG", "certified_email": "",
+    })
 
-    with patch.object(server.companies_api, "get_company_info", return_value=company), \
+    with patch.object(server.clients_api, "get_client", return_value=own_company), \
          patch.object(server.issued_api, "create_issued_document", side_effect=_capture):
         out = asyncio.run(server.call_tool("create_self_own_invoice", {
+            "client_id": 42,
             "items": [{"name": "Autoconsumo", "qty": 1, "net_price": 100, "vat_rate": 22}],
         }))
 
@@ -80,8 +85,25 @@ def test_create_self_own_invoice_uses_company_entity_when_no_client(server_modul
     body = captured["create_issued_document_request"]["data"]
     assert body["type"] == "self_own_invoice"
     assert body["entity"]["name"] == "Mia Azienda Srl"
+    # the regression guard: fiscal identity must not be empty
+    assert body["entity"]["vat_number"] == "IT12345678901"
+    assert body["entity"]["tax_code"] == "MIAZND80A01H501X"
     assert body["e_invoice"] is True
     assert body["ei_data"]["payment_method"] == "MP05"
+
+
+def test_create_self_own_invoice_requires_client_id(server_module):
+    """Without client_id we cannot obtain the recipient's fiscal data, so we must
+    refuse with a clear error rather than emit an invalid (empty-VAT) e-invoice."""
+    server = server_module
+    with patch.object(server.issued_api, "create_issued_document") as create:
+        out = asyncio.run(server.call_tool("create_self_own_invoice", {
+            "items": [{"name": "Autoconsumo", "qty": 1, "net_price": 100, "vat_rate": 22}],
+        }))
+    result = json.loads(out[0].text)
+    assert result["success"] is False
+    assert "client_id" in result["error"]
+    create.assert_not_called()  # never reached the FIC API
 
 
 def test_create_self_supplier_invoice_uses_counterparty_entity(server_module):
@@ -114,21 +136,26 @@ def test_create_self_supplier_invoice_uses_counterparty_entity(server_module):
 def test_self_own_invoice_revenue_center_validation(server_module):
     """revenue_center validation still applies to self-invoices."""
     server = server_module
-    company = _obj_response({"name": "Mia Azienda Srl", "vat_number": "IT123", "tax_code": "TC1", "country": "Italia"})
+    own_company = _obj_response({
+        "id": 42, "name": "Mia Azienda Srl", "vat_number": "IT123",
+        "tax_code": "TC1", "ei_code": "ABCDEFG", "certified_email": "",
+    })
 
     with patch.object(server.info_api, "list_cost_centers", return_value=_list_response(["CostOnly"])), \
          patch.object(server.info_api, "list_revenue_centers", return_value=_list_response(["RevenueOnly"])), \
-         patch.object(server.companies_api, "get_company_info", return_value=company), \
+         patch.object(server.clients_api, "get_client", return_value=own_company), \
          patch.object(server.issued_api, "create_issued_document",
                       return_value=_obj_response({"id": 1, "number": 1, "date": "2026-05-31"})):
 
         good = asyncio.run(server.call_tool("create_self_own_invoice", {
+            "client_id": 42,
             "items": [{"name": "X", "qty": 1, "net_price": 10, "vat_rate": 22}],
             "revenue_center": "RevenueOnly",
         }))
         assert json.loads(good[0].text)["success"] is True
 
         bad = asyncio.run(server.call_tool("create_self_own_invoice", {
+            "client_id": 42,
             "items": [{"name": "X", "qty": 1, "net_price": 10, "vat_rate": 22}],
             "revenue_center": "CostOnly",
         }))

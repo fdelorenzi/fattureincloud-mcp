@@ -22,7 +22,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `create_client` | Create a new client |
 | `update_client` | Update an existing client |
 | `create_invoice` | Create a draft invoice (optional `revenue_center`) |
-| `create_self_own_invoice` | Create a draft autofattura propria (`self_own_invoice`); defaults to the own company if no `client_id`. Scope `issued_documents.self_invoices` |
+| `create_self_own_invoice` | Create a draft autofattura propria (`self_own_invoice`); `client_id` points to the company's own registry entry (needed for its VAT / tax code). Scope `issued_documents.self_invoices` |
 | `create_self_supplier_invoice` | Create a draft autofattura per fornitore (`self_supplier_invoice`). Scope `issued_documents.self_invoices` |
 | `create_credit_note` | Create a draft credit note (optional `revenue_center`) |
 | `create_proforma` | Create a draft proforma (optional `revenue_center`) |

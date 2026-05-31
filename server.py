@@ -8,12 +8,15 @@ Author: Mediaform s.c.r.l. (https://media-form.it)
 License: MIT
 """
 
+import calendar
 import json
 import os
+import time
 import traceback
 from datetime import datetime, timedelta
 
 import fattureincloud_python_sdk as fic
+from fattureincloud_python_sdk.exceptions import ApiException
 from fattureincloud_python_sdk.api.issued_documents_api import IssuedDocumentsApi
 from fattureincloud_python_sdk.api.issued_e_invoices_api import IssuedEInvoicesApi
 from fattureincloud_python_sdk.api.received_documents_api import ReceivedDocumentsApi
@@ -131,6 +134,29 @@ def fetch_revenue_centers(*, company_id):
 # a pathological account can't trigger thousands of round-trips; if we hit the cap
 # the caller surfaces truncated=True instead of returning a partial list as total.
 MAX_LIST_PAGES = 100
+# FIC enforces per-minute rate limits; walking many pages back-to-back can hit
+# HTTP 429. Retry the offending page a few times with exponential backoff before
+# giving up, honouring a Retry-After header when present.
+RATE_LIMIT_MAX_RETRIES = 4
+RATE_LIMIT_BASE_DELAY = 1.0
+
+
+def _list_page(list_fn, **kwargs):
+    """Call a FIC list endpoint, retrying with backoff on HTTP 429."""
+    delay = RATE_LIMIT_BASE_DELAY
+    for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
+        try:
+            return list_fn(**kwargs)
+        except ApiException as exc:
+            if exc.status != 429 or attempt == RATE_LIMIT_MAX_RETRIES:
+                raise
+            retry_after = None
+            try:
+                retry_after = float((exc.headers or {}).get("Retry-After"))
+            except (TypeError, ValueError):
+                retry_after = None
+            time.sleep(retry_after if retry_after is not None else delay)
+            delay *= 2
 
 
 def fetch_all_pages(list_fn, **kwargs):
@@ -141,24 +167,32 @@ def fetch_all_pages(list_fn, **kwargs):
     the concatenated list of raw model objects across all pages and ``meta`` is
     ``{"total", "last_page", "returned_count", "truncated"}`` so callers can expose
     pagination state and detect truncation instead of mistaking a partial page for
-    the full set."""
+    the full set. Walks at most ``MAX_LIST_PAGES`` pages; if the API reports more,
+    ``truncated`` is True so the result is never mistaken for complete."""
     kwargs.setdefault("per_page", 100)
-    first = list_fn(page=1, **kwargs)
+    first = _list_page(list_fn, page=1, **kwargs)
     items = list(first.data or [])
-    last_page = getattr(first, "last_page", 1) or 1
+    # Coerce defensively: a missing / None / non-int last_page must not break the
+    # range() math below (e.g. a bare mock attribute or a float from the SDK).
+    try:
+        last_page = int(getattr(first, "last_page", 1) or 1)
+    except (TypeError, ValueError):
+        last_page = 1
+    last_page = max(last_page, 1)
     total = getattr(first, "total", None)
-    truncated = False
+    try:
+        total = int(total) if total is not None else None
+    except (TypeError, ValueError):
+        total = None
     capped = min(last_page, MAX_LIST_PAGES)
     for page in range(2, capped + 1):
-        resp = list_fn(page=page, **kwargs)
+        resp = _list_page(list_fn, page=page, **kwargs)
         items.extend(resp.data or [])
-    if last_page > MAX_LIST_PAGES:
-        truncated = True
     meta = {
         "total": total if total is not None else len(items),
         "last_page": last_page,
         "returned_count": len(items),
-        "truncated": truncated,
+        "truncated": last_page > MAX_LIST_PAGES,
     }
     return items, meta
 
@@ -204,40 +238,25 @@ def build_items_list(items_data, negate=False):
     return items_list
 
 
-def get_company_entity():
-    """Build a document entity representing the user's own company.
-
-    Used for autofatture proprie (`self_own_invoice`) where the issuer is also
-    the recipient and no external counterparty client_id is supplied."""
-    try:
-        data = companies_api.get_company_info(company_id=COMPANY_ID).data.to_dict()
-    except Exception:
-        return None
-    return {
-        "name": data.get("name", ""),
-        "vat_number": data.get("vat_number", ""),
-        "tax_code": data.get("tax_code", ""),
-        "country": data.get("country", "Italia"),
-    }
-
-
 def build_issued_document(doc_type, client_id, items_data, date_str, payment_days,
                           visible_subject, negate_prices=False, source_invoice_id=None,
                           revenue_center=None):
-    # Self-invoices ("autofattura propria") may target the company itself: when no
-    # counterparty client_id is supplied, build the entity from the company registry.
-    if client_id:
-        client_data = get_client_by_id(client_id)
-        if not client_data:
-            return None, f"Cliente con ID {client_id} non trovato"
-        entity = build_entity_from_client(client_id, client_data)
-    elif doc_type == "self_own_invoice":
-        entity = get_company_entity()
-        if not entity:
-            return None, "Impossibile recuperare i dati dell'azienda per l'autofattura propria"
-        client_data = {"name": entity.get("name")}
-    else:
-        return None, "client_id obbligatorio per questo tipo di documento"
+    # Every issued document — autofatture proprie included — needs a recipient
+    # entity carrying valid fiscal data (vat_number / tax_code), otherwise the
+    # e-invoice is rejected by SDI. For an "autofattura propria" the recipient is
+    # the company itself, registered in its own anagrafica: the caller passes that
+    # registry id as client_id. The company-info endpoint does NOT expose the
+    # fiscal identity, so we never fabricate an entity from it.
+    if not client_id:
+        return None, (
+            "client_id obbligatorio: indica l'ID dell'anagrafica (per l'autofattura "
+            "propria, la propria azienda registrata in anagrafica). Usa list_clients "
+            "per trovarlo."
+        )
+    client_data = get_client_by_id(client_id)
+    if not client_data:
+        return None, f"Cliente con ID {client_id} non trovato"
+    entity = build_entity_from_client(client_id, client_data)
 
     if revenue_center:
         known = fetch_revenue_centers(company_id=COMPANY_ID)
@@ -440,18 +459,18 @@ async def list_tools():
         ),
         Tool(
             name="create_self_own_invoice",
-            description="Crea autofattura propria (self_own_invoice, bozza) — l'azienda figura sia come emittente sia come destinatario (autoconsumo, splafonamento, reverse charge). Se client_id è omesso, l'intestatario è la propria azienda. Documento elettronico inviabile allo SDI. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire. Richiede scope OAuth issued_documents.self_invoices.",
+            description="Crea autofattura propria (self_own_invoice, bozza) — l'azienda figura sia come emittente sia come destinatario (autoconsumo, splafonamento, reverse charge). client_id deve puntare all'anagrafica della propria azienda (registrala come cliente se non c'è): serve per i dati fiscali (P.IVA / cod. fiscale) richiesti dall'e-invoice. Documento elettronico inviabile allo SDI. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire. Richiede scope OAuth issued_documents.self_invoices.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "client_id": {"type": "integer", "description": "ID controparte (opzionale; default: propria azienda)"},
+                    "client_id": {"type": "integer", "description": "ID dell'anagrafica della propria azienda (intestatario dell'autofattura)"},
                     "items": {"type": "array", "items": item_schema},
                     "date": {"type": "string", "description": "Data YYYY-MM-DD (default: oggi)"},
                     "payment_days": {"type": "integer", "description": "Giorni pagamento (default: 30)"},
                     "visible_subject": {"type": "string", "description": "Oggetto visibile"},
                     "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, deve esistere — vedi list_cost_centers)"}
                 },
-                "required": ["items"]
+                "required": ["client_id", "items"]
             },
             annotations=_ann(),
         ),
@@ -708,7 +727,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             if month:
-                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else 29
+                last_day = calendar.monthrange(year, month)[1]
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
 
             docs, meta = fetch_all_pages(
@@ -1365,7 +1384,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             query = arguments.get("query")
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             if month:
-                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else 29
+                last_day = calendar.monthrange(year, month)[1]
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
             raw_docs, meta = fetch_all_pages(
                 received_api.list_received_documents,
@@ -1401,11 +1420,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             client_filter = (arguments.get("client_name") or "").lower().strip()
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
 
-            emesse_docs, _ = fetch_all_pages(
+            emesse_docs, emesse_meta = fetch_all_pages(
                 issued_api.list_issued_documents,
                 company_id=COMPANY_ID, type="invoice", q=q, fieldset="detailed"
             )
-            ndc_docs, _ = fetch_all_pages(
+            ndc_docs, ndc_meta = fetch_all_pages(
                 issued_api.list_issued_documents,
                 company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed"
             )
@@ -1441,8 +1460,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             fatturato_netto = totale_fatturato - totale_ndc
 
             totale_costi = 0
+            costi_meta = {"truncated": False}
             if not client_filter:
-                ricevute_docs, _ = fetch_all_pages(
+                ricevute_docs, costi_meta = fetch_all_pages(
                     received_api.list_received_documents,
                     company_id=COMPANY_ID, type="expense", q=q, fieldset="detailed"
                 )
@@ -1464,12 +1484,20 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "margine_lordo": round(fatturato_netto - totale_costi, 2) if not client_filter else "N/A",
                 "prossime_scadenze": fatture_non_pagate[:10]
             }
+            # If any underlying list hit the pagination cap these totals understate
+            # reality — flag it loudly rather than letting the summary look complete.
+            if emesse_meta["truncated"] or ndc_meta["truncated"] or costi_meta["truncated"]:
+                result["truncated"] = True
+                result["warning"] = (
+                    f"Risultato parziale: superato il limite di {MAX_LIST_PAGES} pagine "
+                    "su almeno una lista; i totali sottostimano i valori reali."
+                )
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "check_numeration":
             year = arguments.get("year", datetime.now().year)
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
-            raw_docs, _ = fetch_all_pages(
+            raw_docs, num_meta = fetch_all_pages(
                 issued_api.list_issued_documents,
                 company_id=COMPANY_ID, type="invoice", q=q
             )
@@ -1502,6 +1530,13 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "status": "✓ Numerazione continua" if len(gaps) == 0 else f"⚠ Trovati {len(gaps)} problemi",
                 "gaps": gaps
             }
+            # Truncated input would invent false "gaps" for the unread tail — say so.
+            if num_meta["truncated"]:
+                result["truncated"] = True
+                result["warning"] = (
+                    f"Risultato parziale: superato il limite di {MAX_LIST_PAGES} pagine; "
+                    "i 'gaps' oltre l'ultima pagina letta non sono affidabili."
+                )
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "list_cost_centers":

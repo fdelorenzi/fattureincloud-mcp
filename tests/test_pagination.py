@@ -17,6 +17,8 @@ import sys
 import pytest
 from unittest.mock import MagicMock
 
+from fattureincloud_python_sdk.exceptions import ApiException
+
 
 @pytest.fixture
 def server_module(tmp_path, monkeypatch):
@@ -118,6 +120,69 @@ def test_fetch_all_pages_empty(server_module):
     assert fn.calls == [1]
 
 
+def test_fetch_all_pages_coerces_noninteger_last_page(server_module):
+    """A missing / None / non-int last_page must not break the range() math —
+    it degrades to a single page rather than raising."""
+    server = server_module
+
+    def fn(*, page, **kwargs):
+        resp = MagicMock()
+        resp.data = [_doc(id=1)]
+        resp.last_page = None      # e.g. endpoint omitted pagination metadata
+        resp.total = None
+        return resp
+
+    result, meta = server.fetch_all_pages(fn, per_page=100)
+    assert len(result) == 1
+    assert meta["last_page"] == 1
+    assert meta["total"] == 1
+    assert meta["truncated"] is False
+
+
+def test_fetch_all_pages_retries_on_rate_limit(server_module, monkeypatch):
+    """A 429 is retried with backoff (we don't actually sleep in the test)."""
+    server = server_module
+    monkeypatch.setattr(server.time, "sleep", lambda *_: None)
+
+    calls = {"n": 0}
+
+    def fn(*, page, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ApiException(status=429)
+        return _page([_doc(id=1)], last_page=1, total=1, current_page=1)
+
+    result, meta = server.fetch_all_pages(fn, per_page=100)
+    assert len(result) == 1
+    assert calls["n"] == 2  # failed once, succeeded on retry
+
+
+def test_fetch_all_pages_reraises_after_max_retries(server_module, monkeypatch):
+    server = server_module
+    monkeypatch.setattr(server.time, "sleep", lambda *_: None)
+
+    def fn(*, page, **kwargs):
+        raise ApiException(status=429)
+
+    with pytest.raises(ApiException):
+        server.fetch_all_pages(fn, per_page=100)
+
+
+def test_fetch_all_pages_does_not_retry_non_429(server_module, monkeypatch):
+    """Non-rate-limit API errors propagate immediately (no pointless retries)."""
+    server = server_module
+    monkeypatch.setattr(server.time, "sleep", lambda *_: None)
+    calls = {"n": 0}
+
+    def fn(*, page, **kwargs):
+        calls["n"] += 1
+        raise ApiException(status=400)
+
+    with pytest.raises(ApiException):
+        server.fetch_all_pages(fn, per_page=100)
+    assert calls["n"] == 1
+
+
 def test_fetch_all_pages_flags_truncation_at_cap(server_module, monkeypatch):
     """When last_page exceeds the safety cap, surface truncated=True instead of
     pretending the partial list is complete."""
@@ -210,7 +275,16 @@ def test_get_situation_sums_across_all_pages(server_module):
              payments_list=[{"amount": 122, "status": "paid"}])
         for i in range(120)  # 2 pages
     ]
-    fn_issued = paged_list_fn(invoices, per_page=100)
+    invoice_pages = paged_list_fn(invoices, per_page=100)
+    invoice_calls = []
+
+    def fn_issued(*, page, type, **kwargs):
+        # get_situation queries invoices and credit_notes separately; only the
+        # invoice query returns data, so credit notes don't pollute the total.
+        if type == "invoice":
+            invoice_calls.append(page)
+            return invoice_pages(page=page, type=type, **kwargs)
+        return _page([], last_page=1, total=0, current_page=page)
 
     def fn_empty(*, page, **kwargs):
         return _page([], last_page=1, total=0, current_page=page)
@@ -222,5 +296,72 @@ def test_get_situation_sums_across_all_pages(server_module):
 
     payload = json.loads(out[0].text)
     # 120 invoices summed across both pages, not just the first 100
-    assert fn_issued.calls[:2] == [1, 2]
+    assert invoice_calls == [1, 2]
     assert payload["fatturato_lordo"] == pytest.approx(120 * 122)
+    assert payload["note_credito"] == 0  # credit-note query was distinct and empty
+    assert "truncated" not in payload
+
+
+def test_get_situation_flags_truncation(server_module, monkeypatch):
+    """If a list exceeds the page cap, get_situation must warn that its totals
+    understate reality instead of looking complete."""
+    server = server_module
+    monkeypatch.setattr(server, "MAX_LIST_PAGES", 2)
+    invoices = [
+        _doc(id=i, number=i, entity={"name": "C"},
+             payments_list=[{"amount": 100, "status": "paid"}])
+        for i in range(500)  # 5 pages > cap of 2
+    ]
+    invoice_pages = paged_list_fn(invoices, per_page=100)
+
+    def fn_issued(*, page, type, **kwargs):
+        if type == "invoice":
+            return invoice_pages(page=page, type=type, **kwargs)
+        return _page([], last_page=1, total=0, current_page=page)
+
+    def fn_empty(*, page, **kwargs):
+        return _page([], last_page=1, total=0, current_page=page)
+
+    import unittest.mock as m
+    with m.patch.object(server.issued_api, "list_issued_documents", side_effect=fn_issued), \
+         m.patch.object(server.received_api, "list_received_documents", side_effect=fn_empty):
+        out = asyncio.run(server.call_tool("get_situation", {"year": 2025}))
+
+    payload = json.loads(out[0].text)
+    assert payload["truncated"] is True
+    assert "parziale" in payload["warning"].lower()
+
+
+def test_check_numeration_flags_truncation(server_module, monkeypatch):
+    server = server_module
+    monkeypatch.setattr(server, "MAX_LIST_PAGES", 2)
+    invoices = [_doc(id=i, number=i + 1) for i in range(500)]  # 5 pages > cap
+    fn = paged_list_fn(invoices, per_page=100)
+
+    import unittest.mock as m
+    with m.patch.object(server.issued_api, "list_issued_documents", side_effect=fn):
+        out = asyncio.run(server.call_tool("check_numeration", {"year": 2025}))
+
+    payload = json.loads(out[0].text)
+    assert payload["truncated"] is True
+
+
+def test_list_invoices_february_query_respects_leap_year(server_module):
+    """February's upper-bound date must reflect the actual month length, not a
+    hardcoded 29 (which produces an invalid 2025-02-29 in non-leap years)."""
+    server = server_module
+    captured = {}
+
+    def fn(*, page, q, **kwargs):
+        captured["q"] = q
+        return _page([], last_page=1, total=0, current_page=page)
+
+    import unittest.mock as m
+    with m.patch.object(server.issued_api, "list_issued_documents", side_effect=fn):
+        asyncio.run(server.call_tool("list_invoices", {"year": 2025, "month": 2}))
+    assert "2025-02-28" in captured["q"]   # 2025 is not a leap year
+    assert "2025-02-29" not in captured["q"]
+
+    with m.patch.object(server.issued_api, "list_issued_documents", side_effect=fn):
+        asyncio.run(server.call_tool("list_invoices", {"year": 2024, "month": 2}))
+    assert "2024-02-29" in captured["q"]   # 2024 is a leap year
