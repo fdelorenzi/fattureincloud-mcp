@@ -128,6 +128,83 @@ def fetch_revenue_centers(*, company_id):
         return []
 
 
+@cache.cached("payment_accounts", ttl=timedelta(hours=24))
+def fetch_payment_accounts(*, company_id):
+    """Payment accounts (FIC `/info/payment_accounts`) — bank / cash / virtual legs
+    such as a Wise EUR/USD/GBP account. Used to discover and validate
+    `payment_account_id` when registering a payment on a document."""
+    try:
+        response = info_api.list_payment_accounts(company_id=company_id)
+        return [pa.to_dict() for pa in (response.data or [])]
+    except Exception:
+        return []
+
+
+def _normalize_status(value):
+    """`to_dict()` may yield an enum repr like 'IssuedDocumentStatus.not_paid'
+    (issued docs) or a plain string 'not_paid' (received docs) — normalise both."""
+    return str(value or "").split(".")[-1]
+
+
+def _settle_payments(orig_payments, paid_date, account_id, amount=None):
+    """Rebuild a document's payments_list, flipping open installments to paid.
+
+    The FIC modify endpoint replaces the entire payments array, so every existing
+    line is resent with its `id` preserved (omitting one would delete it); only the
+    targeted open lines are switched to paid with `paid_date` + `payment_account`.
+
+    With `amount` set, only the single open installment matching that amount is
+    settled; otherwise every open (not_paid) line is. Returns
+    ``(payments_list, settled_count, settled_amount, error)``."""
+    lines = []
+    open_indices = []
+    for idx, p in enumerate(orig_payments):
+        status = _normalize_status(p.get("status")) or "not_paid"
+        line = {
+            "amount": p.get("amount", 0),
+            "due_date": str(p.get("due_date", ""))[:10],
+            "status": status,
+        }
+        if p.get("id"):
+            line["id"] = p["id"]
+        pt = p.get("payment_terms")
+        if isinstance(pt, dict):
+            line["payment_terms"] = {"days": pt.get("days", 0), "type": pt.get("type", "standard")}
+        if status == "paid":
+            # preserve an already-settled line exactly as-is
+            if p.get("paid_date"):
+                line["paid_date"] = str(p["paid_date"])[:10]
+            pa = p.get("payment_account")
+            if isinstance(pa, dict) and pa.get("id"):
+                line["payment_account"] = {"id": pa["id"]}
+        else:
+            open_indices.append(idx)
+        lines.append(line)
+
+    if not open_indices:
+        return lines, 0, 0.0, None  # already fully paid — nothing to do
+
+    if amount is not None:
+        targets = [i for i in open_indices if round(lines[i]["amount"], 2) == round(amount, 2)]
+        if not targets:
+            opens = [lines[i]["amount"] for i in open_indices]
+            return None, 0, 0.0, (
+                f"Nessuna rata aperta con importo {amount}. Rate aperte: {opens}"
+            )
+        to_settle = targets[:1]
+    else:
+        to_settle = open_indices
+
+    settled_amount = 0.0
+    for i in to_settle:
+        lines[i]["status"] = "paid"
+        lines[i]["paid_date"] = paid_date
+        lines[i]["payment_account"] = {"id": account_id}
+        settled_amount += lines[i]["amount"]
+
+    return lines, len(to_settle), round(settled_amount, 2), None
+
+
 # FIC v2 paginates every list endpoint (1-based pages) and returns last_page /
 # total in the response body. Reading only the first page silently truncates the
 # result — the defect this guards against. Cap the number of pages we will walk so
@@ -680,6 +757,28 @@ async def list_tools():
             description="Lista combinata di centri di costo e ricavo configurati in FattureInCloud. L'API FIC espone due liste separate (cost_centers per documenti ricevuti, revenue_centers per documenti emessi); questo tool ne ritorna l'unione deduplicata e ordinata, coerente con la vista 'Analisi centri c/r' della UI FIC. Le validation interne dei tool di mutazione sono type-specific: create_invoice/credit_note/proforma/update_document/duplicate_invoice/convert_proforma_to_invoice validano `revenue_center` contro la sola lista revenue_centers; create_received_document valida `cost_center` contro la sola lista cost_centers. Read-only.",
             inputSchema={"type": "object", "properties": {}},
             annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="list_payment_accounts",
+            description="Lista dei conti di pagamento configurati in FattureInCloud (banche, cassa, conti virtuali come Wise EUR/USD/GBP). Ritorna id, name, iban, type, virtual. Usa l'id come `payment_account_id` in register_payment. Read-only.",
+            inputSchema={"type": "object", "properties": {}},
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="register_payment",
+            description="Registra un pagamento su un documento (segna come PAGATE le rate aperte) contro un conto di pagamento. Per impostazione predefinita salda l'intero residuo aperto; passa `amount` per saldare una singola rata di quell'importo. `payment_account_id` è l'id numerico di un conto (vedi list_payment_accounts). Funziona su documenti emessi (`document_type=issued`, default — fatture/NDC) e ricevuti (`document_type=received` — spese fornitori). NON modifica le bozze: opera sulle rate del documento. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma all'utente prima di eseguire.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento da saldare"},
+                    "payment_account_id": {"type": "integer", "description": "ID numerico del conto di pagamento (vedi list_payment_accounts)"},
+                    "document_type": {"type": "string", "description": "issued (default, documenti emessi) o received (documenti ricevuti / spese fornitori)"},
+                    "paid_date": {"type": "string", "description": "Data pagamento YYYY-MM-DD (default: oggi)"},
+                    "amount": {"type": "number", "description": "Opzionale: salda solo la rata aperta con questo importo invece dell'intero residuo"}
+                },
+                "required": ["document_id", "payment_account_id"]
+            },
+            annotations=_ann(),
         ),
         Tool(
             name="get_received_document",
@@ -1544,6 +1643,102 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             revenue = fetch_revenue_centers(company_id=COMPANY_ID)
             centers = sorted(set(cost) | set(revenue))
             return [TextContent(type="text", text=json.dumps(centers, indent=2, ensure_ascii=False))]
+
+        elif name == "list_payment_accounts":
+            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            result = [
+                {"id": a.get("id"), "name": a.get("name"), "iban": a.get("iban"),
+                 "type": a.get("type"), "virtual": a.get("virtual")}
+                for a in accounts
+            ]
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "register_payment":
+            document_id = arguments["document_id"]
+            account_id = arguments["payment_account_id"]
+            document_type = arguments.get("document_type", "issued")
+            paid_date = arguments.get("paid_date") or datetime.now().strftime("%Y-%m-%d")
+            amount = arguments.get("amount")
+
+            if document_type not in ("issued", "received"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": "document_type deve essere 'issued' o 'received'"
+                }, ensure_ascii=False))]
+            try:
+                datetime.strptime(paid_date, "%Y-%m-%d")
+            except ValueError:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": f"paid_date deve essere in formato YYYY-MM-DD (ricevuto: {paid_date})"
+                }, ensure_ascii=False))]
+
+            # Validate the payment account up front so we never attach a bogus id.
+            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            valid_ids = [a.get("id") for a in accounts]
+            if account_id not in valid_ids:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"payment_account_id {account_id} non esiste. Conti disponibili: "
+                             + str([{"id": a.get("id"), "name": a.get("name")} for a in accounts])
+                             + ". Usa list_payment_accounts."
+                }, ensure_ascii=False))]
+
+            if document_type == "received":
+                resp = received_api.get_received_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            else:
+                resp = issued_api.get_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            orig = resp.data.to_dict()
+            orig_payments = orig.get("payments_list") or []
+            if not orig_payments:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": "Il documento non ha rate di pagamento da saldare."
+                }, ensure_ascii=False))]
+
+            new_list, settled, settled_amount, err = _settle_payments(
+                orig_payments, paid_date, account_id, amount
+            )
+            if err:
+                return [TextContent(type="text", text=json.dumps({"success": False, "error": err}, ensure_ascii=False))]
+
+            if settled == 0:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": True, "document_id": document_id, "document_type": document_type,
+                    "settled_installments": 0, "settled_amount": 0, "remaining_amount": 0,
+                    "fully_paid": True, "message": "Documento già completamente saldato: nessuna modifica."
+                }, ensure_ascii=False))]
+
+            body = {"data": {"payments_list": new_list}}
+            if document_type == "received":
+                upd = received_api.modify_received_document(
+                    company_id=COMPANY_ID, document_id=document_id, modify_received_document_request=body
+                )
+            else:
+                upd = issued_api.modify_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id, modify_issued_document_request=body
+                )
+            d = upd.data.to_dict()
+            remaining = sum(
+                p.get("amount", 0) or 0
+                for p in (d.get("payments_list") or [])
+                if _normalize_status(p.get("status")) != "paid"
+            )
+            result = {
+                "success": True,
+                "document_id": document_id,
+                "document_type": document_type,
+                "paid_date": paid_date,
+                "payment_account_id": account_id,
+                "settled_installments": settled,
+                "settled_amount": settled_amount,
+                "remaining_amount": round(remaining, 2),
+                "fully_paid": remaining <= 0.005,
+                "message": f"Registrato pagamento di {settled_amount} su {settled} rata/e. "
+                           f"Residuo: {round(remaining, 2)}.",
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "get_received_document":
             doc_id = arguments["document_id"]

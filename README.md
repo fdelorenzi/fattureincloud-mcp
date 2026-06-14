@@ -10,7 +10,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 
 > ⚠️ **Unofficial integration.** Not affiliated with, endorsed by, or sponsored by TeamSystem S.p.A., owner of the FattureInCloud trademark. The trademark is used here for descriptive purposes only.
 
-## Features (25 tools)
+## Features (27 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -37,10 +37,10 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `get_received_document` | Full detail of a received document by ID |
 | `create_received_document` | Create a passive document / expense / received self-invoice (`type=self_invoice`, optional `cost_center`) |
 | `list_cost_centers` | List configured cost / revenue centers |
+| `list_payment_accounts` | List payment accounts (banks, cash, virtual legs like Wise EUR/USD/GBP) with their `id` |
+| `register_payment` | Mark a document's open installments as paid against a payment account (issued or received; full balance by default, or a single installment via `amount`) |
 | `get_situation` | Yearly dashboard: net revenue, collected, outstanding, costs, margin |
 | `check_numeration` | Verify invoice numbering continuity |
-
-> Marking payments as "paid" is intentionally not exposed: the FattureInCloud API requires a payment account that cannot be reliably retrieved through the SDK. Use the FattureInCloud web panel for that operation.
 
 ## Installation
 

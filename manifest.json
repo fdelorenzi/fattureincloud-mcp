@@ -91,6 +91,8 @@
     {"name": "get_situation", "description": "Yearly financial dashboard: net revenue (invoices minus credit notes), collected, outstanding, costs, margin. Optional client filter."},
     {"name": "check_numeration", "description": "Verify invoice numbering continuity for a given year. Reports gaps."},
     {"name": "list_cost_centers", "description": "List configured cost AND revenue centers (deduplicated union of the two FIC API endpoints, matching the 'Analisi centri c/r' view in FattureInCloud's UI). Validation on issued document mutations matches the input against revenue_centers only; validation on received document mutations matches against cost_centers only."},
+    {"name": "list_payment_accounts", "description": "List the configured payment accounts (banks, cash, virtual accounts such as Wise EUR/USD/GBP) with id, name, iban, type. Use the id as payment_account_id in register_payment."},
+    {"name": "register_payment", "description": "Mark a document's open payment installments as paid against a payment account. Settles the full open balance by default, or a single installment when amount is given. Works on issued documents (document_type=issued) and received documents (document_type=received). Requires write scope on the relevant document family."},
     {"name": "get_received_document", "description": "Get full detail of a single received document by ID."},
     {"name": "create_received_document", "description": "Create a received document (expense, passive credit/delivery note, or received self-invoice via type=self_invoice) with supplier, amounts, optional category and description, and optional cost_center."}
   ],
