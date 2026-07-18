@@ -10,7 +10,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 
 > ⚠️ **Unofficial integration.** Not affiliated with, endorsed by, or sponsored by TeamSystem S.p.A., owner of the FattureInCloud trademark. The trademark is used here for descriptive purposes only.
 
-## Features (27 tools)
+## Features (40 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -36,11 +36,28 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `list_received_documents` | List supplier documents incl. received self-invoices (exposes `cost_center` when present) |
 | `get_received_document` | Full detail of a received document by ID |
 | `create_received_document` | Create a passive document / expense / received self-invoice (`type=self_invoice`, optional `cost_center`) |
+| `update_received_document` | Update a passive document / expense (partial; recomputes gross) |
+| `delete_received_document` | Delete a passive document / expense (irreversible) |
+| `list_suppliers` | List suppliers (anagrafica) with optional filter. Scope `suppliers` |
+| `create_supplier` | Create a new supplier. Scope `suppliers` |
+| `update_supplier` | Update an existing supplier. Scope `suppliers` |
 | `list_cost_centers` | List configured cost / revenue centers |
 | `list_payment_accounts` | List payment accounts (banks, cash, virtual legs like Wise EUR/USD/GBP) with their `id` |
 | `register_payment` | Mark a document's open installments as paid against a payment account (issued or received; full balance by default, or a single installment via `amount`) |
+| `list_cashbook_entries` | **Prima Nota / ledger**: chronological cash & bank movements over a date range (kind, in/out, amounts, accounts). Scope `cashbook` |
+| `get_cashbook_entry` | Detail of a single cashbook (prima nota) entry. Scope `cashbook` |
+| `create_cashbook_entry` | Add a **manual** prima nota movement (bank fees, transfers, interest; `type=in/out`). Scope `cashbook` |
+| `modify_cashbook_entry` | Edit a manual cashbook entry (refuses auto-generated entries). Scope `cashbook` |
+| `delete_cashbook_entry` | Delete a manual cashbook entry (refuses auto-generated entries). Scope `cashbook` |
+| `get_account_balance` | **Reconciliation view**: total in/out and net book movement for one payment account over a range (compare against your bank statement). Scope `cashbook` |
+| `list_f24` | List F24 tax payments (optional year/month). Scope `taxes` |
+| `list_receipts` | List receipts / corrispettivi (optional year/month). Scope `receipts` |
 | `get_situation` | Yearly dashboard: net revenue, collected, outstanding, costs, margin |
 | `check_numeration` | Verify invoice numbering continuity |
+
+> **Bank reconciliation note:** FattureInCloud's automatic bank reconciliation (bank-statement import + AI matching via TS Pay) is a UI-only feature and is **not exposed by the public API**. This server instead gives you the underlying **Prima Nota (cashbook)** ledger and a computed book-balance per account (`get_account_balance`) so you can reconcile against a statement yourself.
+
+> **Extra OAuth scopes** (only if you use the new tools): `cashbook`, `suppliers`, `taxes`, `receipts`. Manual tokens created before these tools existed must be re-issued with the scopes you need.
 
 ## Installation
 

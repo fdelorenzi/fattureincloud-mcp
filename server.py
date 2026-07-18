@@ -23,6 +23,10 @@ from fattureincloud_python_sdk.api.received_documents_api import ReceivedDocumen
 from fattureincloud_python_sdk.api.clients_api import ClientsApi
 from fattureincloud_python_sdk.api.companies_api import CompaniesApi
 from fattureincloud_python_sdk.api.info_api import InfoApi
+from fattureincloud_python_sdk.api.cashbook_api import CashbookApi
+from fattureincloud_python_sdk.api.suppliers_api import SuppliersApi
+from fattureincloud_python_sdk.api.taxes_api import TaxesApi
+from fattureincloud_python_sdk.api.receipts_api import ReceiptsApi
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -55,6 +59,10 @@ received_api = ReceivedDocumentsApi(api_client)
 clients_api = ClientsApi(api_client)
 companies_api = CompaniesApi(api_client)
 info_api = InfoApi(api_client)
+cashbook_api = CashbookApi(api_client)
+suppliers_api = SuppliersApi(api_client)
+taxes_api = TaxesApi(api_client)
+receipts_api = ReceiptsApi(api_client)
 
 app = Server("fattureincloud")
 
@@ -144,6 +152,97 @@ def _normalize_status(value):
     """`to_dict()` may yield an enum repr like 'IssuedDocumentStatus.not_paid'
     (issued docs) or a plain string 'not_paid' (received docs) — normalise both."""
     return str(value or "").split(".")[-1]
+
+
+def _build_cashbook_data(*, kind, var_date, description, entry_type, amount,
+                         account_id, entity_name=None, document=None):
+    """Build the ``data`` payload for a Cashbook (Prima Nota) entry.
+
+    Direction is money-critical and encoded solely by ``entry_type``:
+    ``in`` books to ``amount_in`` + ``payment_account_in``; ``out`` books to
+    ``amount_out`` + ``payment_account_out``. The opposite pair is always omitted
+    so a movement can never be recorded in both directions. Amounts are positive
+    and rounded to 2 decimals. Raises ``ValueError`` on an invalid ``entry_type``
+    or a non-positive amount. The ``date`` key uses the FIC JSON alias of the
+    model's ``var_date`` field."""
+    if entry_type not in ("in", "out"):
+        raise ValueError(f"entry_type deve essere 'in' o 'out' (ricevuto: {entry_type})")
+    amt = round(float(amount), 2)
+    if amt <= 0:
+        raise ValueError(f"amount deve essere positivo (ricevuto: {amount})")
+    data = {
+        "kind": kind,
+        "date": var_date,
+        "description": description,
+        "type": entry_type,
+    }
+    if entity_name:
+        data["entity_name"] = entity_name
+    if document:
+        data["document"] = document
+    if entry_type == "in":
+        data["amount_in"] = amt
+        data["payment_account_in"] = {"id": account_id}
+    else:
+        data["amount_out"] = amt
+        data["payment_account_out"] = {"id": account_id}
+    return data
+
+
+def _account_ref(pa):
+    """Compact {id, name} for a payment-account dict on a cashbook entry (or None)."""
+    if isinstance(pa, dict) and pa.get("id") is not None:
+        ref = {"id": pa["id"]}
+        if pa.get("name"):
+            ref["name"] = pa["name"]
+        return ref
+    return None
+
+
+def _normalize_cashbook_entry(d):
+    """Flatten a Cashbook entry `to_dict()` into a stable, compact shape.
+
+    `kind`/`type` may arrive as enum reprs (e.g. 'CashbookEntryKind.cashbook') and
+    the payment-account / document legs as nested dicts — normalise all of them."""
+    doc = d.get("document")
+    document = None
+    if isinstance(doc, dict) and doc.get("id") is not None:
+        document = {"id": doc.get("id"), "type": _normalize_status(doc.get("type")) or None}
+    return {
+        "id": d.get("id"),
+        "date": str(d.get("date", "")),
+        "description": d.get("description"),
+        "kind": _normalize_status(d.get("kind")) or None,
+        "type": _normalize_status(d.get("type")) or None,
+        "entity_name": d.get("entity_name"),
+        "amount_in": d.get("amount_in"),
+        "amount_out": d.get("amount_out"),
+        "account_in": _account_ref(d.get("payment_account_in")),
+        "account_out": _account_ref(d.get("payment_account_out")),
+        "document": document,
+    }
+
+
+def _in_period(date_str, year=None, month=None):
+    """True if an ISO ``YYYY-MM-DD`` date falls in the given year (and month, if set).
+
+    With no filter both None) everything passes. When a filter is active a
+    missing/malformed date is excluded rather than silently kept."""
+    if year is None and month is None:
+        return True
+    ds = str(date_str or "")[:10]
+    if len(ds) < 10:  # require a full ISO YYYY-MM-DD; a bare "2026-03" is not a day
+        return False
+    try:
+        y = int(ds[0:4])
+        m = int(ds[5:7])
+    except ValueError:
+        return False
+    if year is not None and y != year:
+        return False
+    if month is not None and m != month:
+        return False
+    return True
 
 
 def _settle_payments(orig_payments, paid_date, account_id, amount=None):
@@ -518,6 +617,63 @@ async def list_tools():
             annotations=_ann(idempotent=True),
         ),
         Tool(
+            name="list_suppliers",
+            description="Lista fornitori (anagrafica; tutte le pagine FIC lette e concatenate). Ritorna {count, total, returned_count, last_page, truncated, suppliers[]}.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Filtro nome/ragione sociale (opzionale)"}
+                }
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="create_supplier",
+            description="Crea nuovo fornitore in anagrafica.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Nome/Ragione sociale"},
+                    "vat_number": {"type": "string", "description": "Partita IVA (opzionale)"},
+                    "tax_code": {"type": "string", "description": "Codice fiscale (opzionale)"},
+                    "email": {"type": "string", "description": "Email ordinaria (opzionale)"},
+                    "certified_email": {"type": "string", "description": "PEC (opzionale)"},
+                    "address_street": {"type": "string", "description": "Indirizzo (opzionale)"},
+                    "address_city": {"type": "string", "description": "Città (opzionale)"},
+                    "address_postal_code": {"type": "string", "description": "CAP (opzionale)"},
+                    "address_province": {"type": "string", "description": "Provincia (opzionale)"},
+                    "country": {"type": "string", "description": "Paese (default: Italia)"},
+                    "phone": {"type": "string", "description": "Telefono (opzionale)"},
+                    "bank_iban": {"type": "string", "description": "IBAN del fornitore (opzionale)"}
+                },
+                "required": ["name"]
+            },
+            annotations=_ann(),
+        ),
+        Tool(
+            name="update_supplier",
+            description="Aggiorna dati fornitore esistente. Passa solo i campi da modificare.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {"type": "integer", "description": "ID fornitore"},
+                    "name": {"type": "string", "description": "Nome/Ragione sociale (opzionale)"},
+                    "vat_number": {"type": "string", "description": "Partita IVA (opzionale)"},
+                    "tax_code": {"type": "string", "description": "Codice fiscale (opzionale)"},
+                    "email": {"type": "string", "description": "Email ordinaria (opzionale)"},
+                    "certified_email": {"type": "string", "description": "PEC (opzionale)"},
+                    "address_street": {"type": "string", "description": "Indirizzo (opzionale)"},
+                    "address_city": {"type": "string", "description": "Città (opzionale)"},
+                    "address_postal_code": {"type": "string", "description": "CAP (opzionale)"},
+                    "address_province": {"type": "string", "description": "Provincia (opzionale)"},
+                    "phone": {"type": "string", "description": "Telefono (opzionale)"},
+                    "bank_iban": {"type": "string", "description": "IBAN del fornitore (opzionale)"}
+                },
+                "required": ["supplier_id"]
+            },
+            annotations=_ann(idempotent=True),
+        ),
+        Tool(
             name="create_invoice",
             description="Crea nuova fattura (bozza). IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire.",
             inputSchema={
@@ -812,6 +968,152 @@ async def list_tools():
             },
             annotations=_ann(),
         ),
+        Tool(
+            name="update_received_document",
+            description="Aggiorna un documento passivo/spesa esistente (semplice, senza righe dettagliate). Passa solo i campi da modificare; gli altri sono preservati. Se cambi amount_net/amount_vat, amount_gross viene ricalcolato. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma all'utente.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento ricevuto"},
+                    "supplier_name": {"type": "string", "description": "Nome fornitore (opzionale)"},
+                    "supplier_vat_number": {"type": "string", "description": "P.IVA fornitore (opzionale)"},
+                    "date": {"type": "string", "description": "Data YYYY-MM-DD (opzionale)"},
+                    "amount_net": {"type": "number", "description": "Importo netto (opzionale)"},
+                    "amount_vat": {"type": "number", "description": "Importo IVA (opzionale)"},
+                    "category": {"type": "string", "description": "Categoria spesa (opzionale)"},
+                    "description": {"type": "string", "description": "Descrizione (opzionale)"},
+                    "cost_center": {"type": "string", "description": "Centro di costo (opzionale, deve esistere)"}
+                },
+                "required": ["document_id"]
+            },
+            annotations=_ann(idempotent=True),
+        ),
+        Tool(
+            name="delete_received_document",
+            description="Elimina un documento passivo/spesa. ATTENZIONE: azione irreversibile — chiedere SEMPRE conferma esplicita all'utente.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento ricevuto da eliminare"}
+                },
+                "required": ["document_id"]
+            },
+            annotations=_ann(destructive=True, idempotent=True),
+        ),
+        Tool(
+            name="list_f24",
+            description="Lista modelli F24 (versamenti fiscali) — parte della vista di libro/ledger. Filtri opzionali year e month applicati lato client sulla scadenza (due_date). Ritorna {count, total, returned_count, last_page, truncated, f24[]}.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "year": {"type": "integer", "description": "Filtro anno sulla scadenza (opzionale)"},
+                    "month": {"type": "integer", "description": "Filtro mese 1-12 sulla scadenza (opzionale)"}
+                }
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="list_receipts",
+            description="Lista corrispettivi/ricevute (receipts) — parte della vista di libro/ledger. Filtri opzionali year e month applicati lato client sulla data. Ritorna {count, total, returned_count, last_page, truncated, receipts[]}.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "year": {"type": "integer", "description": "Filtro anno sulla data (opzionale)"},
+                    "month": {"type": "integer", "description": "Filtro mese 1-12 sulla data (opzionale)"}
+                }
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="list_cashbook_entries",
+            description="Prima Nota (Cashbook): elenco cronologico dei movimenti di cassa/banca in un intervallo di date. Ogni voce ha kind (cashbook=manuale, issued_document, received_document, tax, receipt), type (in/out), amount_in/amount_out e i conti di pagamento. Parametri: date_from e date_to (YYYY-MM-DD, OBBLIGATORI), type (opzionale: in/out), payment_account_id (opzionale, filtra per conto), year (opzionale), kind (opzionale, filtro lato client). Ritorna {count, entries[]}. NB: questo è il registro contabile; non è la riconciliazione bancaria automatica (non esposta dall'API FIC).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "date_from": {"type": "string", "description": "Data inizio YYYY-MM-DD (obbligatoria)"},
+                    "date_to": {"type": "string", "description": "Data fine YYYY-MM-DD (obbligatoria)"},
+                    "type": {"type": "string", "description": "Filtro direzione: in o out (opzionale)"},
+                    "payment_account_id": {"type": "integer", "description": "Filtra per conto di pagamento (opzionale, vedi list_payment_accounts)"},
+                    "year": {"type": "integer", "description": "Filtro anno (opzionale)"},
+                    "kind": {"type": "string", "description": "Filtro lato client per tipo movimento: cashbook, issued_document, received_document, tax, receipt (opzionale)"}
+                },
+                "required": ["date_from", "date_to"]
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="get_cashbook_entry",
+            description="Dettaglio di una singola voce di Prima Nota (Cashbook) per id.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "entry_id": {"type": "string", "description": "ID della voce di prima nota"}
+                },
+                "required": ["entry_id"]
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="get_account_balance",
+            description="Vista di riconciliazione: somma i movimenti di Prima Nota (entrate/uscite) di UN conto di pagamento in un intervallo di date. Ritorna {payment_account, date_from, date_to, total_in, total_out, net, movement_count, entries[]}. IMPORTANTE: è il saldo di movimento LATO LIBRO (FIC) nell'intervallo, NON un saldo bancario reale in tempo reale (l'API FIC non espone il saldo del conto né l'import estratto conto). Confrontare `net`/movimenti con l'estratto conto della banca per riconciliare.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "payment_account_id": {"type": "integer", "description": "ID del conto di pagamento (vedi list_payment_accounts)"},
+                    "date_from": {"type": "string", "description": "Data inizio YYYY-MM-DD (obbligatoria)"},
+                    "date_to": {"type": "string", "description": "Data fine YYYY-MM-DD (obbligatoria)"}
+                },
+                "required": ["payment_account_id", "date_from", "date_to"]
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="create_cashbook_entry",
+            description="Crea una voce MANUALE di Prima Nota (Cashbook, kind=cashbook) — es. commissioni bancarie, giroconti, interessi, prelievi/versamenti contanti. `type` in=entrata, out=uscita; `amount` sempre positivo (la direzione la determina `type`). `payment_account_id` è l'id di un conto (vedi list_payment_accounts). IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma all'utente prima di eseguire. Richiede lo scope OAuth cashbook.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "Data movimento YYYY-MM-DD (default: oggi)"},
+                    "description": {"type": "string", "description": "Descrizione del movimento"},
+                    "type": {"type": "string", "description": "Direzione: in (entrata) o out (uscita)"},
+                    "amount": {"type": "number", "description": "Importo positivo"},
+                    "payment_account_id": {"type": "integer", "description": "ID del conto di pagamento (vedi list_payment_accounts)"},
+                    "entity_name": {"type": "string", "description": "Nome controparte (opzionale)"}
+                },
+                "required": ["description", "type", "amount", "payment_account_id"]
+            },
+            annotations=_ann(),
+        ),
+        Tool(
+            name="modify_cashbook_entry",
+            description="Modifica una voce MANUALE di Prima Nota (solo kind=cashbook). Aggiorna solo i campi forniti (data, descrizione, direzione+importo, conto, controparte) preservando il resto. RIFIUTA le voci non manuali (issued_document/received_document/tax/receipt) perché appartengono ai rispettivi documenti. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma all'utente.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "entry_id": {"type": "string", "description": "ID della voce di prima nota da modificare"},
+                    "date": {"type": "string", "description": "Nuova data YYYY-MM-DD (opzionale)"},
+                    "description": {"type": "string", "description": "Nuova descrizione (opzionale)"},
+                    "type": {"type": "string", "description": "Nuova direzione in/out (opzionale; richiede anche amount e payment_account_id)"},
+                    "amount": {"type": "number", "description": "Nuovo importo positivo (opzionale; richiede type e payment_account_id)"},
+                    "payment_account_id": {"type": "integer", "description": "Nuovo conto (opzionale; richiede type e amount)"},
+                    "entity_name": {"type": "string", "description": "Nuova controparte (opzionale)"}
+                },
+                "required": ["entry_id"]
+            },
+            annotations=_ann(idempotent=True),
+        ),
+        Tool(
+            name="delete_cashbook_entry",
+            description="Elimina una voce MANUALE di Prima Nota (solo kind=cashbook). RIFIUTA le voci auto-generate (issued_document/received_document/tax/receipt): vanno gestite dai rispettivi documenti, eliminarle qui desincronizza la contabilità. ATTENZIONE: azione irreversibile — chiedere SEMPRE conferma esplicita all'utente.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "entry_id": {"type": "string", "description": "ID della voce di prima nota da eliminare"}
+                },
+                "required": ["entry_id"]
+            },
+            annotations=_ann(destructive=True, idempotent=True),
+        ),
     ]
 
 
@@ -1015,6 +1317,91 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "id": d.get("id"),
                 "name": d.get("name"),
                 "message": f"Cliente '{d.get('name')}' aggiornato con successo."
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "list_suppliers":
+            query = arguments.get("query")
+            raw_suppliers, meta = fetch_all_pages(
+                suppliers_api.list_suppliers, company_id=COMPANY_ID
+            )
+            suppliers = []
+            for s in raw_suppliers:
+                sd = s.to_dict()
+                supplier = {"id": sd.get("id"), "name": sd.get("name"),
+                            "vat": sd.get("vat_number"), "tax_code": sd.get("tax_code"),
+                            "email": sd.get("email"), "bank_iban": sd.get("bank_iban")}
+                if query and query.lower() not in (supplier["name"] or "").lower():
+                    continue
+                suppliers.append(supplier)
+            result = {
+                "count": len(suppliers),
+                "total": meta["total"],
+                "returned_count": meta["returned_count"],
+                "last_page": meta["last_page"],
+                "truncated": meta["truncated"],
+                "suppliers": suppliers,
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "create_supplier":
+            supplier_data = {
+                "name": arguments["name"],
+                "vat_number": arguments.get("vat_number", ""),
+                "tax_code": arguments.get("tax_code", ""),
+                "email": arguments.get("email", ""),
+                "certified_email": arguments.get("certified_email", ""),
+                "address_street": arguments.get("address_street", ""),
+                "address_city": arguments.get("address_city", ""),
+                "address_postal_code": arguments.get("address_postal_code", ""),
+                "address_province": arguments.get("address_province", ""),
+                "country": arguments.get("country", "Italia"),
+                "phone": arguments.get("phone", ""),
+                "bank_iban": arguments.get("bank_iban", ""),
+            }
+            response = suppliers_api.create_supplier(
+                company_id=COMPANY_ID,
+                create_supplier_request={"data": supplier_data}
+            )
+            d = response.data.to_dict()
+            result = {
+                "success": True,
+                "id": d.get("id"),
+                "name": d.get("name"),
+                "vat_number": d.get("vat_number"),
+                "message": f"Fornitore '{d.get('name')}' creato con ID {d.get('id')}."
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "update_supplier":
+            supplier_id = arguments["supplier_id"]
+            try:
+                orig_resp = suppliers_api.get_supplier(company_id=COMPANY_ID, supplier_id=supplier_id)
+                orig = orig_resp.data.to_dict()
+            except ApiException:
+                return [TextContent(type="text", text=json.dumps(
+                    {"success": False, "error": f"Fornitore {supplier_id} non trovato"},
+                    ensure_ascii=False))]
+            fields = ["name", "vat_number", "tax_code", "email", "certified_email",
+                      "address_street", "address_city", "address_postal_code",
+                      "address_province", "phone", "bank_iban"]
+            supplier_data = {}
+            for f in fields:
+                if f in arguments:
+                    supplier_data[f] = arguments[f]
+                elif orig.get(f) is not None:
+                    supplier_data[f] = orig[f]
+            response = suppliers_api.modify_supplier(
+                company_id=COMPANY_ID,
+                supplier_id=supplier_id,
+                modify_supplier_request={"data": supplier_data}
+            )
+            d = response.data.to_dict()
+            result = {
+                "success": True,
+                "id": d.get("id"),
+                "name": d.get("name"),
+                "message": f"Fornitore '{d.get('name')}' aggiornato con successo."
             }
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
@@ -1840,6 +2227,452 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             if cost_center:
                 result["cost_center"] = cost_center
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "update_received_document":
+            document_id = arguments["document_id"]
+            new_date = arguments.get("date")
+            if new_date is not None:
+                try:
+                    datetime.strptime(new_date, "%Y-%m-%d")
+                except ValueError:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"date deve essere in formato YYYY-MM-DD (ricevuto: {new_date})"
+                    }, ensure_ascii=False))]
+            new_cc = arguments.get("cost_center")
+            if new_cc:
+                known = fetch_cost_centers(company_id=COMPANY_ID)
+                if new_cc not in known:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"cost_center '{new_cc}' non esiste. Disponibili: {known}."
+                    }, ensure_ascii=False))]
+            try:
+                orig_resp = received_api.get_received_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+                orig = orig_resp.data.to_dict()
+            except ApiException:
+                return [TextContent(type="text", text=json.dumps(
+                    {"success": False, "error": f"Documento ricevuto {document_id} non trovato"},
+                    ensure_ascii=False))]
+
+            # This simple editor rebuilds the document from scalar fields. A doc with
+            # detailed line items would have them WIPED by the FIC replace-on-modify, so
+            # refuse rather than silently destroy the item breakdown.
+            if orig.get("items_list"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"Il documento {document_id} ha righe dettagliate (items_list): "
+                             "modificalo dall'interfaccia FattureInCloud per non perderle."
+                }, ensure_ascii=False))]
+
+            data = {}
+            if orig.get("type"):
+                data["type"] = _normalize_status(orig.get("type"))
+            orig_entity = orig.get("entity") or {}
+            entity = {"name": arguments.get("supplier_name", orig_entity.get("name"))}
+            vat = arguments.get("supplier_vat_number", orig_entity.get("vat_number"))
+            if vat:
+                entity["vat_number"] = vat
+            data["entity"] = entity
+            data["date"] = new_date or str(orig.get("date", ""))[:10]
+            amount_net = arguments.get("amount_net", orig.get("amount_net"))
+            amount_vat = arguments.get("amount_vat", orig.get("amount_vat"))
+            if amount_net is not None:
+                data["amount_net"] = amount_net
+            if amount_vat is not None:
+                data["amount_vat"] = amount_vat
+            if amount_net is not None and amount_vat is not None:
+                data["amount_gross"] = round(amount_net + amount_vat, 2)
+            elif orig.get("amount_gross") is not None:
+                data["amount_gross"] = orig.get("amount_gross")
+            category = arguments.get("category", orig.get("category"))
+            if category:
+                data["category"] = category
+            description = arguments.get("description", orig.get("description"))
+            if description:
+                data["description"] = description
+            rc_center = new_cc if new_cc else orig.get("rc_center")
+            if rc_center:
+                data["rc_center"] = rc_center
+
+            # FIC modify REPLACES the resource, so the existing installment schedule must be
+            # re-sent or it is wiped. Preserve every line (id kept). If the gross changed and
+            # there is a single installment, keep it consistent with the new total; with
+            # multiple installments refuse (the split must be managed via register_payment/UI).
+            orig_payments = orig.get("payments_list") or []
+            if orig_payments:
+                old_gross = orig.get("amount_gross")
+                new_gross = data.get("amount_gross")
+                gross_changed = (
+                    new_gross is not None and old_gross is not None
+                    and round(new_gross, 2) != round(old_gross, 2)
+                )
+                if gross_changed and len(orig_payments) > 1:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"Il documento {document_id} ha più rate: cambiare il totale "
+                                 "richiede di gestire le rate via register_payment o dalla UI FIC."
+                    }, ensure_ascii=False))]
+                preserved = []
+                for p in orig_payments:
+                    line = {
+                        "amount": p.get("amount", 0),
+                        "due_date": str(p.get("due_date", ""))[:10],
+                        "status": _normalize_status(p.get("status")) or "not_paid",
+                    }
+                    if p.get("id"):
+                        line["id"] = p["id"]
+                    if p.get("paid_date"):
+                        line["paid_date"] = str(p["paid_date"])[:10]
+                    pa = p.get("payment_account")
+                    if isinstance(pa, dict) and pa.get("id"):
+                        line["payment_account"] = {"id": pa["id"]}
+                    pt = p.get("payment_terms")
+                    if isinstance(pt, dict):
+                        line["payment_terms"] = {"days": pt.get("days", 0),
+                                                 "type": pt.get("type", "standard")}
+                    preserved.append(line)
+                if gross_changed and len(preserved) == 1:
+                    preserved[0]["amount"] = data["amount_gross"]
+                data["payments_list"] = preserved
+
+            response = received_api.modify_received_document(
+                company_id=COMPANY_ID, document_id=document_id,
+                modify_received_document_request={"data": data}
+            )
+            d = response.data.to_dict()
+            result = {
+                "success": True,
+                "id": d.get("id"),
+                "type": _normalize_status(d.get("type")),
+                "supplier": d.get("entity", {}).get("name") if d.get("entity") else None,
+                "date": str(d.get("date", "")),
+                "amount_gross": d.get("amount_gross"),
+                "message": f"Documento ricevuto {document_id} aggiornato.",
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "delete_received_document":
+            document_id = arguments["document_id"]
+            try:
+                received_api.delete_received_document(
+                    company_id=COMPANY_ID, document_id=document_id
+                )
+            except ApiException as exc:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"Impossibile eliminare il documento {document_id}: {exc.status or ''} "
+                             f"(non trovato o non eliminabile)."
+                }, ensure_ascii=False))]
+            return [TextContent(type="text", text=json.dumps({
+                "success": True, "document_id": document_id,
+                "message": f"Documento ricevuto {document_id} eliminato."
+            }, ensure_ascii=False))]
+
+        elif name == "list_f24":
+            year = arguments.get("year")
+            month = arguments.get("month")
+            raw, meta = fetch_all_pages(taxes_api.list_f24, company_id=COMPANY_ID)
+            rows = []
+            for it in raw:
+                d = it.to_dict()
+                if not _in_period(d.get("due_date"), year, month):
+                    continue
+                rows.append({
+                    "id": d.get("id"),
+                    "due_date": str(d.get("due_date", "")),
+                    "amount": d.get("amount"),
+                    "status": _normalize_status(d.get("status")) or None,
+                    "description": d.get("description"),
+                    "payment_account": _account_ref(d.get("payment_account")),
+                })
+            result = {
+                "count": len(rows),
+                "total": meta["total"],
+                "returned_count": meta["returned_count"],
+                "last_page": meta["last_page"],
+                "truncated": meta["truncated"],
+                "f24": rows,
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "list_receipts":
+            year = arguments.get("year")
+            month = arguments.get("month")
+            raw, meta = fetch_all_pages(receipts_api.list_receipts, company_id=COMPANY_ID)
+            rows = []
+            for it in raw:
+                d = it.to_dict()
+                if not _in_period(d.get("date"), year, month):
+                    continue
+                rows.append({
+                    "id": d.get("id"),
+                    "date": str(d.get("date", "")),
+                    "number": d.get("number"),
+                    "numeration": d.get("numeration"),
+                    "type": _normalize_status(d.get("type")) or None,
+                    "amount_net": d.get("amount_net"),
+                    "amount_vat": d.get("amount_vat"),
+                    "amount_gross": d.get("amount_gross"),
+                    "description": d.get("description"),
+                    "payment_account": _account_ref(d.get("payment_account")),
+                    "rc_center": d.get("rc_center"),
+                })
+            result = {
+                "count": len(rows),
+                "total": meta["total"],
+                "returned_count": meta["returned_count"],
+                "last_page": meta["last_page"],
+                "truncated": meta["truncated"],
+                "receipts": rows,
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "list_cashbook_entries":
+            date_from = arguments.get("date_from")
+            date_to = arguments.get("date_to")
+            for label, val in (("date_from", date_from), ("date_to", date_to)):
+                if not val:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False, "error": f"{label} è obbligatoria (formato YYYY-MM-DD)."
+                    }, ensure_ascii=False))]
+                try:
+                    datetime.strptime(val, "%Y-%m-%d")
+                except ValueError:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"{label} deve essere in formato YYYY-MM-DD (ricevuto: {val})"
+                    }, ensure_ascii=False))]
+            kwargs = {"company_id": COMPANY_ID, "date_from": date_from, "date_to": date_to}
+            if arguments.get("type") is not None:
+                kwargs["type"] = arguments["type"]
+            if arguments.get("payment_account_id") is not None:
+                kwargs["payment_account_id"] = arguments["payment_account_id"]
+            if arguments.get("year") is not None:
+                kwargs["year"] = arguments["year"]
+            resp = cashbook_api.list_cashbook_entries(**kwargs)
+            kind_filter = arguments.get("kind")
+            entries = []
+            for item in (resp.data or []):
+                norm = _normalize_cashbook_entry(item.to_dict())
+                if kind_filter and norm["kind"] != kind_filter:
+                    continue
+                entries.append(norm)
+            result = {"count": len(entries), "entries": entries}
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "get_cashbook_entry":
+            entry_id = str(arguments["entry_id"])
+            resp = cashbook_api.get_cashbook_entry(company_id=COMPANY_ID, document_id=entry_id)
+            return [TextContent(type="text", text=json.dumps(
+                _normalize_cashbook_entry(resp.data.to_dict()), indent=2, ensure_ascii=False))]
+
+        elif name == "get_account_balance":
+            account_id = arguments["payment_account_id"]
+            date_from = arguments.get("date_from")
+            date_to = arguments.get("date_to")
+            for label, val in (("date_from", date_from), ("date_to", date_to)):
+                if not val:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False, "error": f"{label} è obbligatoria (formato YYYY-MM-DD)."
+                    }, ensure_ascii=False))]
+                try:
+                    datetime.strptime(val, "%Y-%m-%d")
+                except ValueError:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"{label} deve essere in formato YYYY-MM-DD (ricevuto: {val})"
+                    }, ensure_ascii=False))]
+            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            valid = {a.get("id"): a for a in accounts}
+            if account_id not in valid:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"payment_account_id {account_id} non esiste. Conti disponibili: "
+                             + str([{"id": a.get("id"), "name": a.get("name")} for a in accounts])
+                             + ". Usa list_payment_accounts."
+                }, ensure_ascii=False))]
+            resp = cashbook_api.list_cashbook_entries(
+                company_id=COMPANY_ID, date_from=date_from, date_to=date_to,
+                payment_account_id=account_id,
+            )
+            total_in = 0.0
+            total_out = 0.0
+            entries = []
+            for item in (resp.data or []):
+                norm = _normalize_cashbook_entry(item.to_dict())
+                # Count only the leg that belongs to THIS account: a transfer between two
+                # accounts is returned when either leg matches, but only its matching side
+                # affects this account's balance.
+                if norm["account_in"] and norm["account_in"]["id"] == account_id:
+                    total_in += norm["amount_in"] or 0
+                if norm["account_out"] and norm["account_out"]["id"] == account_id:
+                    total_out += norm["amount_out"] or 0
+                entries.append(norm)
+            total_in = round(total_in, 2)
+            total_out = round(total_out, 2)
+            result = {
+                "payment_account": {"id": account_id, "name": valid[account_id].get("name")},
+                "date_from": date_from,
+                "date_to": date_to,
+                "total_in": total_in,
+                "total_out": total_out,
+                "net": round(total_in - total_out, 2),
+                "movement_count": len(entries),
+                "note": "Saldo di MOVIMENTO lato libro (FIC) nell'intervallo, non un saldo "
+                        "bancario reale in tempo reale. Confronta net/movimenti con l'estratto "
+                        "conto della banca per riconciliare.",
+                "entries": entries,
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "create_cashbook_entry":
+            entry_type = arguments["type"]
+            amount = arguments["amount"]
+            account_id = arguments["payment_account_id"]
+            var_date = arguments.get("date") or datetime.now().strftime("%Y-%m-%d")
+            description = arguments.get("description", "")
+            entity_name = arguments.get("entity_name")
+            try:
+                datetime.strptime(var_date, "%Y-%m-%d")
+            except ValueError:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"date deve essere in formato YYYY-MM-DD (ricevuto: {var_date})"
+                }, ensure_ascii=False))]
+            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            valid_ids = [a.get("id") for a in accounts]
+            if account_id not in valid_ids:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"payment_account_id {account_id} non esiste. Conti disponibili: "
+                             + str([{"id": a.get("id"), "name": a.get("name")} for a in accounts])
+                             + ". Usa list_payment_accounts."
+                }, ensure_ascii=False))]
+            try:
+                data = _build_cashbook_data(
+                    kind="cashbook", var_date=var_date, description=description,
+                    entry_type=entry_type, amount=amount, account_id=account_id,
+                    entity_name=entity_name,
+                )
+            except ValueError as ve:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": str(ve)
+                }, ensure_ascii=False))]
+            resp = cashbook_api.create_cashbook_entry(
+                company_id=COMPANY_ID, create_cashbook_entry_request={"data": data}
+            )
+            d = resp.data.to_dict()
+            result = {
+                "success": True,
+                "entry": _normalize_cashbook_entry(d),
+                "message": f"Voce di prima nota creata (ID {d.get('id')}).",
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "modify_cashbook_entry":
+            entry_id = str(arguments["entry_id"])
+            resp = cashbook_api.get_cashbook_entry(company_id=COMPANY_ID, document_id=entry_id)
+            existing = resp.data.to_dict()
+            kind = _normalize_status(existing.get("kind")) or "cashbook"
+            if kind != "cashbook":
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"Solo le voci manuali (kind=cashbook) sono modificabili; questa è "
+                             f"kind={kind} e appartiene al suo documento."
+                }, ensure_ascii=False))]
+            existing_type = _normalize_status(existing.get("type")) or "in"
+            if existing_type == "in":
+                existing_amount = existing.get("amount_in")
+                existing_account = (existing.get("payment_account_in") or {}).get("id")
+            else:
+                existing_amount = existing.get("amount_out")
+                existing_account = (existing.get("payment_account_out") or {}).get("id")
+            var_date = arguments.get("date") or str(existing.get("date", ""))[:10]
+            try:
+                datetime.strptime(var_date, "%Y-%m-%d")
+            except ValueError:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"date deve essere in formato YYYY-MM-DD (ricevuto: {var_date})"
+                }, ensure_ascii=False))]
+            description = arguments.get("description")
+            if description is None:
+                description = existing.get("description") or ""
+            entity_name = arguments.get("entity_name", existing.get("entity_name"))
+            # Any money-leg change requires type + amount + payment_account_id together, so
+            # direction/amount/account stay internally consistent; otherwise preserve them.
+            money_args = ("type", "amount", "payment_account_id")
+            touches_money = any(arguments.get(k) is not None for k in money_args)
+            if touches_money:
+                if any(arguments.get(k) is None for k in money_args):
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": "Per cambiare importo/direzione servono insieme type, amount e "
+                                 "payment_account_id."
+                    }, ensure_ascii=False))]
+                entry_type = arguments["type"]
+                amount = arguments["amount"]
+                account_id = arguments["payment_account_id"]
+                accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+                if account_id not in [a.get("id") for a in accounts]:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"payment_account_id {account_id} non esiste. Usa list_payment_accounts."
+                    }, ensure_ascii=False))]
+            else:
+                entry_type = existing_type
+                amount = existing_amount
+                account_id = existing_account
+                # A stored entry with a missing amount/account is corrupt: don't crash on
+                # float(None) and never re-write {"id": null}. Ask for the money leg explicitly.
+                if amount is None or account_id is None:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": "La voce esistente ha importo/conto mancante: passa type, amount e "
+                                 "payment_account_id per specificarne il movimento."
+                    }, ensure_ascii=False))]
+            try:
+                data = _build_cashbook_data(
+                    kind="cashbook", var_date=var_date, description=description,
+                    entry_type=entry_type, amount=amount, account_id=account_id,
+                    entity_name=entity_name,
+                )
+            except ValueError as ve:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": str(ve)
+                }, ensure_ascii=False))]
+            upd = cashbook_api.modify_cashbook_entry(
+                company_id=COMPANY_ID, document_id=entry_id,
+                modify_cashbook_entry_request={"data": data},
+            )
+            d = upd.data.to_dict()
+            result = {
+                "success": True,
+                "entry": _normalize_cashbook_entry(d),
+                "message": f"Voce di prima nota {entry_id} aggiornata.",
+            }
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "delete_cashbook_entry":
+            entry_id = str(arguments["entry_id"])
+            resp = cashbook_api.get_cashbook_entry(company_id=COMPANY_ID, document_id=entry_id)
+            existing = resp.data.to_dict()
+            kind = _normalize_status(existing.get("kind")) or "cashbook"
+            if kind != "cashbook":
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"Solo le voci manuali (kind=cashbook) sono eliminabili; questa è "
+                             f"kind={kind}. Gestiscila dal suo documento per non desincronizzare "
+                             f"la contabilità."
+                }, ensure_ascii=False))]
+            cashbook_api.delete_cashbook_entry(company_id=COMPANY_ID, document_id=entry_id)
+            return [TextContent(type="text", text=json.dumps({
+                "success": True, "entry_id": entry_id,
+                "message": f"Voce di prima nota {entry_id} eliminata."
+            }, ensure_ascii=False))]
 
         else:
             return [TextContent(type="text", text=f"Tool '{name}' non trovato")]
