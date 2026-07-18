@@ -167,7 +167,10 @@ def _build_cashbook_data(*, kind, var_date, description, entry_type, amount,
     model's ``var_date`` field."""
     if entry_type not in ("in", "out"):
         raise ValueError(f"entry_type deve essere 'in' o 'out' (ricevuto: {entry_type})")
-    amt = round(float(amount), 2)
+    try:
+        amt = round(float(amount), 2)
+    except (TypeError, ValueError):
+        raise ValueError(f"amount non numerico (ricevuto: {amount!r})")
     if amt <= 0:
         raise ValueError(f"amount deve essere positivo (ricevuto: {amount})")
     data = {
@@ -230,17 +233,15 @@ def _in_period(date_str, year=None, month=None):
     missing/malformed date is excluded rather than silently kept."""
     if year is None and month is None:
         return True
-    ds = str(date_str or "")[:10]
-    if len(ds) < 10:  # require a full ISO YYYY-MM-DD; a bare "2026-03" is not a day
-        return False
+    # Parse a real calendar date (rejects partials like "2026-03", invalid months/days
+    # like "2026-13-05"/"2026-02-30", and wrong separators) rather than slicing blindly.
     try:
-        y = int(ds[0:4])
-        m = int(ds[5:7])
+        d = datetime.strptime(str(date_str or "")[:10], "%Y-%m-%d")
     except ValueError:
         return False
-    if year is not None and y != year:
+    if year is not None and d.year != year:
         return False
-    if month is not None and m != month:
+    if month is not None and d.month != month:
         return False
     return True
 
@@ -2620,7 +2621,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if account_id not in [a.get("id") for a in accounts]:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
-                        "error": f"payment_account_id {account_id} non esiste. Usa list_payment_accounts."
+                        "error": f"payment_account_id {account_id} non esiste. Conti disponibili: "
+                                 + str([{"id": a.get("id"), "name": a.get("name")} for a in accounts])
+                                 + ". Usa list_payment_accounts."
                     }, ensure_ascii=False))]
             else:
                 entry_type = existing_type

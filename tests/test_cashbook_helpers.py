@@ -81,6 +81,17 @@ def test_entity_name_omitted_when_absent(server_module):
     assert "entity_name" not in data
 
 
+def test_non_numeric_amount_raises_valueerror(server_module):
+    # None / non-numeric must surface as ValueError (the handlers catch ValueError and
+    # return clean JSON) — not a raw TypeError that escapes to a traceback response.
+    for bad in (None, "abc", "", object()):
+        with pytest.raises(ValueError):
+            server_module._build_cashbook_data(
+                kind="cashbook", var_date="2026-03-01", description="x",
+                entry_type="in", amount=bad, account_id=10,
+            )
+
+
 def test_invalid_direction_raises(server_module):
     with pytest.raises(ValueError):
         server_module._build_cashbook_data(

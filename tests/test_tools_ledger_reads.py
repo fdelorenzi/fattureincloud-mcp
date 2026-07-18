@@ -105,11 +105,13 @@ def test_list_receipts_filters_by_month(server_module):
     assert row["payment_account"] == {"id": 12, "name": "Cassa"}
 
 
-def test_in_period_rejects_partial_dates(server_module):
+def test_in_period_rejects_partial_and_invalid_dates(server_module):
     server = server_module
     # a day-level filter must not accept a month-only string
     assert server._in_period("2026-03", 2026, 3) is False
-    assert server._in_period("2026-3-05", 2026, 3) is False   # malformed
+    assert server._in_period("2026/03/05", 2026, 3) is False   # wrong separator
+    assert server._in_period("2026-13-05", 2026, 13) is False  # invalid month
+    assert server._in_period("2026-02-30", 2026, 2) is False   # invalid day
     assert server._in_period("2026-03-05", 2026, 3) is True
     assert server._in_period("", 2026, 3) is False
     # no filter → everything passes regardless of shape
