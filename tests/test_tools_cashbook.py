@@ -402,3 +402,52 @@ def test_delete_cashbook_entry_refuses_non_cashbook(server_module):
         result = _run(server, "delete_cashbook_entry", {"entry_id": "7"})
     assert result["success"] is False
     delete.assert_not_called()
+
+
+# --------------------------------------------------- real-enum kind normalization
+# Regression: the real SDK `to_dict()` keeps `kind` as a str-mixin enum member, and on
+# Python 3.11+ `str(CashbookEntryKind.CASHBOOK)` is 'CashbookEntryKind.CASHBOOK' — the
+# UPPERCASE member name, not the 'cashbook' value. Earlier mocks used a lowercased
+# member string, so they never exercised this and the guards wrongly rejected genuine
+# manual entries. These feed the actual enum members through the guards.
+
+def _kind_enum(name):
+    from fattureincloud_python_sdk.models.cashbook_entry_kind import CashbookEntryKind
+    return CashbookEntryKind(name)
+
+
+def test_delete_cashbook_entry_accepts_real_enum_member(server_module):
+    server = server_module
+    existing = {"id": "7", "kind": _kind_enum("cashbook"), "type": "out", "amount_out": 3.5}
+    with patch.object(server.cashbook_api, "get_cashbook_entry",
+                      return_value=_entry_response(existing)), \
+         patch.object(server.cashbook_api, "delete_cashbook_entry") as delete:
+        result = _run(server, "delete_cashbook_entry", {"entry_id": "7"})
+    assert result["success"] is True
+    delete.assert_called_once()
+
+
+def test_delete_cashbook_entry_refuses_real_non_cashbook_enum(server_module):
+    server = server_module
+    existing = {"id": "7", "kind": _kind_enum("tax"), "type": "out", "amount_out": 500.0}
+    with patch.object(server.cashbook_api, "get_cashbook_entry",
+                      return_value=_entry_response(existing)), \
+         patch.object(server.cashbook_api, "delete_cashbook_entry") as delete:
+        result = _run(server, "delete_cashbook_entry", {"entry_id": "7"})
+    assert result["success"] is False
+    delete.assert_not_called()
+
+
+def test_modify_cashbook_entry_accepts_real_enum_member(server_module):
+    server = server_module
+    existing = {"id": "7", "kind": _kind_enum("cashbook"), "type": "out",
+                "date": "2026-03-01", "description": "Old", "amount_out": 3.5,
+                "payment_account_out": {"id": 11}}
+    with patch.object(server.cashbook_api, "get_cashbook_entry",
+                      return_value=_entry_response(existing)), \
+         patch.object(server.cashbook_api, "modify_cashbook_entry",
+                      return_value=_entry_response(existing)) as modify:
+        result = _run(server, "modify_cashbook_entry",
+                      {"entry_id": "7", "description": "relabel"})
+    assert result["success"] is True
+    modify.assert_called_once()

@@ -14,6 +14,7 @@ import os
 import time
 import traceback
 from datetime import datetime, timedelta
+from enum import Enum
 
 import fattureincloud_python_sdk as fic
 from fattureincloud_python_sdk.exceptions import ApiException
@@ -149,8 +150,18 @@ def fetch_payment_accounts(*, company_id):
 
 
 def _normalize_status(value):
-    """`to_dict()` may yield an enum repr like 'IssuedDocumentStatus.not_paid'
-    (issued docs) or a plain string 'not_paid' (received docs) — normalise both."""
+    """Return the lowercase API token (e.g. 'cashbook', 'not_paid') for an enum
+    member or string produced by ``to_dict()``.
+
+    ``to_dict()`` keeps str-mixin SDK enums as their member, not their value. On
+    Python 3.11+ ``str(CashbookEntryKind.CASHBOOK)`` is ``'CashbookEntryKind.CASHBOOK'``
+    — the UPPERCASE *member name*, not the ``'cashbook'`` value — so the old
+    ``str(value).split('.')[-1]`` returned 'CASHBOOK'/'IN'/'PAID' and silently broke
+    every case-sensitive guard and filter (kind/type/status). Read ``.value`` for enum
+    members; fall back to the dotted-string split for plain strings (e.g. received-doc
+    statuses that already arrive as 'not_paid')."""
+    if isinstance(value, Enum):
+        return str(value.value)
     return str(value or "").split(".")[-1]
 
 
@@ -303,6 +314,55 @@ def _settle_payments(orig_payments, paid_date, account_id, amount=None):
         settled_amount += lines[i]["amount"]
 
     return lines, len(to_settle), round(settled_amount, 2), None
+
+
+def _repoint_payments(orig_payments, *, to_account_id, from_account_id=None, payment_id=None):
+    """Rebuild a document's payments_list, swapping `payment_account` on the targeted
+    line(s) to `to_account_id`.
+
+    The FIC modify endpoint replaces the entire payments array, so every existing line is
+    re-sent verbatim (id + all fields preserved, including issued docs' `ei_raw`); only the
+    targeted lines get a new `payment_account`. Targets are selected by `payment_id` (one
+    line) or `from_account_id` (every line currently on that account — only paid lines carry
+    an account). Only lines whose account actually differs from `to_account_id` count as
+    changed. Returns ``(payments_list, changed)`` where `changed` is a list of
+    ``{payment_id, amount, from_account_id, to_account_id}``."""
+    lines = []
+    changed = []
+    for p in orig_payments:
+        line = {
+            "amount": p.get("amount", 0),
+            "due_date": str(p.get("due_date") or "")[:10],
+            "status": _normalize_status(p.get("status")) or "not_paid",
+        }
+        if p.get("id"):
+            line["id"] = p["id"]
+        if p.get("paid_date"):
+            line["paid_date"] = str(p["paid_date"])[:10]
+        pt = p.get("payment_terms")
+        if isinstance(pt, dict):
+            line["payment_terms"] = {"days": pt.get("days", 0), "type": pt.get("type", "standard")}
+        if p.get("ei_raw") is not None:  # issued e-invoice raw payment data — preserve verbatim
+            line["ei_raw"] = p["ei_raw"]
+        pa = p.get("payment_account") if isinstance(p.get("payment_account"), dict) else None
+        cur_acc = pa.get("id") if pa else None
+        if cur_acc is not None:
+            line["payment_account"] = {"id": cur_acc}
+
+        # Only repoint lines that ALREADY carry an account (i.e. registered/paid) — never
+        # fabricate a payment_account on an unpaid line, even when addressed by payment_id.
+        if payment_id is not None:
+            is_target = p.get("id") == payment_id and cur_acc is not None
+        else:
+            is_target = cur_acc == from_account_id
+        if is_target and cur_acc != to_account_id:
+            line["payment_account"] = {"id": to_account_id}
+            changed.append({
+                "payment_id": p.get("id"), "amount": p.get("amount", 0),
+                "from_account_id": cur_acc, "to_account_id": to_account_id,
+            })
+        lines.append(line)
+    return lines, changed
 
 
 # FIC v2 paginates every list endpoint (1-based pages) and returns last_page /
@@ -934,6 +994,23 @@ async def list_tools():
                     "amount": {"type": "number", "description": "Opzionale: salda solo la rata aperta con questo importo invece dell'intero residuo"}
                 },
                 "required": ["document_id", "payment_account_id"]
+            },
+            annotations=_ann(),
+        ),
+        Tool(
+            name="change_payment_account",
+            description="Sposta un pagamento GIÀ REGISTRATO da un conto a un altro (es. pagamento imputato per errore su Wise che va su BPM) senza toccare il resto del documento. A differenza di register_payment (che salda rate aperte) e update_received_document (che rifiuta i documenti con righe di dettaglio, es. e-fatture SDI), questo tool riscrive solo la lista pagamenti, quindi funziona anche sulle e-fatture. Seleziona i pagamenti in UNO di due modi: `from_payment_account_id` (sposta TUTTE le righe pagate su quel conto → conto `to_payment_account_id`) oppure `payment_id` (una singola riga). Solo le righe PAGATE hanno un conto. `document_type`: received (default, spese fornitori) o issued (fatture emesse). Usa `preview=true` per vedere cosa cambierebbe senza scrivere. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma all'utente prima di eseguire (preview escluso).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento"},
+                    "to_payment_account_id": {"type": "integer", "description": "ID del conto di DESTINAZIONE (vedi list_payment_accounts)"},
+                    "from_payment_account_id": {"type": "integer", "description": "Sposta tutte le righe pagate attualmente su questo conto. Alternativo a payment_id (specificarne esattamente uno)."},
+                    "payment_id": {"type": "integer", "description": "Sposta solo la riga di pagamento con questo id. Alternativo a from_payment_account_id (specificarne esattamente uno)."},
+                    "document_type": {"type": "string", "description": "received (default, documenti ricevuti / spese) o issued (documenti emessi)"},
+                    "preview": {"type": "boolean", "description": "Se true, mostra i pagamenti che verrebbero spostati SENZA scrivere (dry-run). Default false."}
+                },
+                "required": ["document_id", "to_payment_account_id"]
             },
             annotations=_ann(),
         ),
@@ -2127,6 +2204,94 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                            f"Residuo: {round(remaining, 2)}.",
             }
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "change_payment_account":
+            document_id = arguments["document_id"]
+            to_account_id = arguments["to_payment_account_id"]
+            from_account_id = arguments.get("from_payment_account_id")
+            payment_id = arguments.get("payment_id")
+            document_type = arguments.get("document_type", "received")
+            preview = bool(arguments.get("preview", False))
+
+            if document_type not in ("issued", "received"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": "document_type deve essere 'issued' o 'received'"
+                }, ensure_ascii=False))]
+            # Exactly one selector: bulk (from_payment_account_id) XOR surgical (payment_id).
+            if (from_account_id is None) == (payment_id is None):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "Specifica esattamente uno tra from_payment_account_id (sposta tutte "
+                             "le righe pagate su quel conto) e payment_id (una sola riga).",
+                }, ensure_ascii=False))]
+
+            # Validate the destination account up front so we never attach a bogus id.
+            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            valid_ids = [a.get("id") for a in accounts]
+            if to_account_id not in valid_ids:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"to_payment_account_id {to_account_id} non esiste. Conti disponibili: "
+                             + str([{"id": a.get("id"), "name": a.get("name")} for a in accounts])
+                             + ". Usa list_payment_accounts.",
+                }, ensure_ascii=False))]
+            if from_account_id is not None and from_account_id == to_account_id:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "from_payment_account_id e to_payment_account_id coincidono: "
+                             "nulla da spostare.",
+                }, ensure_ascii=False))]
+
+            if document_type == "received":
+                resp = received_api.get_received_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            else:
+                resp = issued_api.get_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            orig_payments = resp.data.to_dict().get("payments_list") or []
+
+            new_list, changed = _repoint_payments(
+                orig_payments, to_account_id=to_account_id,
+                from_account_id=from_account_id, payment_id=payment_id,
+            )
+
+            if not changed:
+                sel = (f"conto {from_account_id}" if from_account_id is not None
+                       else f"payment_id {payment_id}")
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "document_id": document_id, "document_type": document_type,
+                    "changed_count": 0,
+                    "error": f"Nessun pagamento da spostare ({sel}). Solo le righe pagate hanno "
+                             "un conto associato; verifica che il documento sia già saldato su "
+                             "quel conto.",
+                }, ensure_ascii=False))]
+
+            if preview:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": True, "preview": True, "document_id": document_id,
+                    "document_type": document_type, "to_payment_account_id": to_account_id,
+                    "changed_count": len(changed), "changed": changed,
+                    "message": f"Anteprima: {len(changed)} pagamento/i verrebbe/ro spostato/i sul "
+                               f"conto {to_account_id}. Nessuna modifica effettuata.",
+                }, indent=2, ensure_ascii=False))]
+
+            body = {"data": {"payments_list": new_list}}
+            if document_type == "received":
+                received_api.modify_received_document(
+                    company_id=COMPANY_ID, document_id=document_id, modify_received_document_request=body
+                )
+            else:
+                issued_api.modify_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id, modify_issued_document_request=body
+                )
+            return [TextContent(type="text", text=json.dumps({
+                "success": True, "document_id": document_id, "document_type": document_type,
+                "to_payment_account_id": to_account_id,
+                "changed_count": len(changed), "changed": changed,
+                "message": f"Spostato/i {len(changed)} pagamento/i sul conto {to_account_id}.",
+            }, indent=2, ensure_ascii=False))]
 
         elif name == "get_received_document":
             doc_id = arguments["document_id"]
