@@ -1,5 +1,5 @@
 """Tests for `change_payment_account`: repoint an existing payment's account
-(e.g. a payment booked to Wise that belongs on BPM) on received or issued documents.
+(e.g. a payment booked to one account that belongs on another) on received or issued documents.
 
 The FIC modify endpoint replaces the whole payments array, so the production code must
 resend every existing line untouched and only swap `payment_account` on the targeted
@@ -49,10 +49,10 @@ def _run(server, name, args):
     return json.loads(asyncio.run(server.call_tool(name, args))[0].text)
 
 
-# Wise=10 (source), BPM=11 (destination), Other=12, Revolut=13
+# Mock source=10, mock destination=11, other accounts=12/13
 ACCOUNTS = [
-    {"id": 10, "name": "Wise EUR", "iban": "BE10", "type": "bank", "virtual": True},
-    {"id": 11, "name": "BPM", "iban": "IT11", "type": "bank", "virtual": False},
+    {"id": 10, "name": "Mock Source", "iban": "XX10", "type": "bank", "virtual": True},
+    {"id": 11, "name": "Mock Destination", "iban": "XX11", "type": "bank", "virtual": False},
     {"id": 12, "name": "Contanti", "iban": None, "type": "standard", "virtual": False},
     {"id": 13, "name": "Revolut", "iban": "LT13", "type": "bank", "virtual": True},
 ]
@@ -63,7 +63,7 @@ RECEIVED_DOC = {
     "payments_list": [
         {"id": 777, "amount": 592.0, "due_date": "2021-08-15", "paid_date": "2021-08-15",
          "status": "paid", "payment_terms": {"days": 0, "type": "standard"},
-         "payment_account": {"id": 10, "name": "Wise EUR", "virtual": True}},
+         "payment_account": {"id": 10, "name": "Mock Source", "virtual": True}},
         {"id": 778, "amount": 100.0, "due_date": "2021-09-15", "paid_date": "2021-09-15",
          "status": "paid",
          "payment_account": {"id": 12, "name": "Contanti", "virtual": False}},
@@ -101,7 +101,7 @@ def test_repoints_paid_line_by_from_account(server_module):
     assert result["changed_count"] == 1
     lines = captured["modify_received_document_request"]["data"]["payments_list"]
     by_id = {l["id"]: l for l in lines}
-    # Wise line repointed to BPM; every other field preserved
+    # Source line repointed to destination; every other field preserved
     assert by_id[777]["payment_account"]["id"] == 11
     assert by_id[777]["amount"] == 592.0
     assert by_id[777]["due_date"] == "2021-08-15"
@@ -196,7 +196,7 @@ def test_no_match_returns_zero_and_does_not_write(server_module):
     server = server_module
     p_acc, p_get, p_mod = _received_patches(server)
     with p_acc, p_get, p_mod as modify:
-        # account 11 (BPM) has no lines on this doc
+        # destination account 11 has no lines on this document
         result = _run(server, "change_payment_account", {
             "document_id": 5, "from_payment_account_id": 13, "to_payment_account_id": 11,
         })
@@ -267,7 +267,7 @@ ISSUED_DOC = {
     "payments_list": [
         {"id": 900, "amount": 300.0, "due_date": "2021-05-01", "paid_date": "2021-05-01",
          "status": "paid", "ei_raw": {"foo": "bar"},
-         "payment_account": {"id": 10, "name": "Wise EUR", "virtual": True}},
+         "payment_account": {"id": 10, "name": "Mock Source", "virtual": True}},
     ],
 }
 

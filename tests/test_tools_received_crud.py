@@ -62,6 +62,69 @@ def test_update_received_document_merges_and_recomputes_gross(server_module):
     assert data["entity"]["name"] == "Acme Srl"  # preserved
 
 
+@pytest.mark.parametrize(
+    ("amount_net", "amount_vat", "expected_gross"),
+    [
+        (100.0, 22.0, 122.0),
+        (1110.92, 0.0, 1110.92),
+        (42.735, 0.0, 42.73),
+    ],
+)
+def test_create_received_document_payment_matches_rounded_gross(
+    server_module, amount_net, amount_vat, expected_gross
+):
+    """FIC requires payments_sum == amount_gross, including VAT-zero documents."""
+    server = server_module
+    captured = {}
+
+    def _create(**kwargs):
+        captured.update(kwargs)
+        data = kwargs["create_received_document_request"]["data"]
+        return _doc_response({"id": 77, **data})
+
+    with patch.object(server.received_api, "create_received_document", side_effect=_create):
+        result = _run(server, "create_received_document", {
+            "supplier_name": "Foreign Supplier",
+            "date": "2026-07-24",
+            "amount_net": amount_net,
+            "amount_vat": amount_vat,
+            "description": "ECB import — completato",
+        })
+
+    assert result["success"] is True
+    data = captured["create_received_document_request"]["data"]
+    assert data["amount_gross"] == expected_gross
+    assert data["payments_list"] == [{
+        "amount": expected_gross,
+        "due_date": "2026-07-24",
+        "status": "not_paid",
+    }]
+
+
+def test_create_received_document_does_not_premark_payment_as_paid(server_module):
+    """Creation must not fabricate account/date history; register_payment owns that."""
+    server = server_module
+
+    def _create(**kwargs):
+        return _doc_response({"id": 77, **kwargs["create_received_document_request"]["data"]})
+
+    with patch.object(
+        server.received_api, "create_received_document", side_effect=_create
+    ) as create:
+        _run(server, "create_received_document", {
+            "supplier_name": "Foreign Supplier",
+            "amount_net": 100,
+            "amount_vat": 0,
+        })
+
+    payment = create.call_args.kwargs[
+        "create_received_document_request"
+    ]["data"]["payments_list"][0]
+    assert payment["status"] == "not_paid"
+    assert "paid_date" not in payment
+    assert "payment_account" not in payment
+
+
 def test_update_received_document_preserves_payment_schedule(server_module):
     """FIC modify REPLACES the resource: an existing payments_list must be re-sent,
     never silently dropped. A single-installment doc keeps its schedule; the amount is

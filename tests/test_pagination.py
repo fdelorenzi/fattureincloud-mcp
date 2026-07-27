@@ -302,6 +302,134 @@ def test_get_situation_sums_across_all_pages(server_module):
     assert "truncated" not in payload
 
 
+def test_get_situation_normalizes_sdk_payment_enums_and_sums_open_installments(
+    server_module,
+):
+    """SDK enum members must count exactly like their lowercase API values."""
+    from fattureincloud_python_sdk.models.issued_document_status import (
+        IssuedDocumentStatus,
+    )
+
+    server = server_module
+    invoices = [
+        _doc(
+            id=1,
+            number=1,
+            entity={"name": "Synthetic Client A"},
+            payments_list=[
+                {"amount": 800, "status": IssuedDocumentStatus.PAID},
+                {"amount": 200, "status": IssuedDocumentStatus.NOT_PAID,
+                 "due_date": "2026-08-01"},
+            ],
+        ),
+        _doc(
+            id=2,
+            number=2,
+            entity={"name": "Synthetic Client B"},
+            payments_list=[{"amount": 500, "status": "paid"}],
+        ),
+    ]
+
+    def fn_issued(*, page, type, **kwargs):
+        docs = invoices if type == "invoice" else []
+        return _page(docs, last_page=1, total=len(docs), current_page=page)
+
+    def fn_empty(*, page, **kwargs):
+        return _page([], last_page=1, total=0, current_page=page)
+
+    import unittest.mock as m
+    with m.patch.object(server.issued_api, "list_issued_documents", side_effect=fn_issued), \
+         m.patch.object(server.received_api, "list_received_documents", side_effect=fn_empty):
+        out = asyncio.run(server.call_tool("get_situation", {"year": 2026}))
+
+    payload = json.loads(out[0].text)
+    assert payload["incassato"] == 1300
+    assert payload["da_incassare"] == 200
+    assert payload["prossime_scadenze"] == [{
+        "number": 1,
+        "client": "Synthetic Client A",
+        "amount": 200,
+        "due_date": "2026-08-01",
+    }]
+
+
+def test_get_situation_exposes_paid_and_open_supplier_balances(server_module):
+    server = server_module
+    received = [
+        _doc(
+            id=10,
+            entity={"name": "Supplier A"},
+            amount_gross=1000,
+            payments_list=[
+                {"amount": 400, "status": "paid"},
+                {"amount": 600, "status": "not_paid", "due_date": "2026-09-01"},
+            ],
+        ),
+        _doc(
+            id=11,
+            entity={"name": "Supplier without schedule"},
+            amount_gross=250,
+            payments_list=[],
+            next_due_date="2026-10-01",
+        ),
+    ]
+
+    def fn_issued(*, page, **kwargs):
+        return _page([], last_page=1, total=0, current_page=page)
+
+    def fn_received(*, page, **kwargs):
+        return _page(received, last_page=1, total=2, current_page=page)
+
+    import unittest.mock as m
+    with m.patch.object(server.issued_api, "list_issued_documents", side_effect=fn_issued), \
+         m.patch.object(server.received_api, "list_received_documents",
+                        side_effect=fn_received):
+        out = asyncio.run(server.call_tool("get_situation", {"year": 2026}))
+
+    payload = json.loads(out[0].text)
+    assert payload["costi_totali"] == 1250
+    assert payload["pagato_fornitori"] == 400
+    assert payload["da_pagare"] == 850
+    assert len(payload["prossime_scadenze_fornitori"]) == 2
+
+
+def test_get_situation_customer_credit_includes_open_proformas_not_revenue(
+    server_module,
+):
+    server = server_module
+    invoice = _doc(
+        id=1, number=1, entity={"name": "Client"},
+        payments_list=[{"amount": 1000, "status": "paid"}],
+    )
+    proforma = _doc(
+        id=2, number=9, entity={"name": "Client"},
+        payments_list=[{
+            "amount": 250,
+            "status": "not_paid",
+            "due_date": "2026-09-30",
+        }],
+    )
+
+    def fn_issued(*, page, type, **kwargs):
+        docs = {"invoice": [invoice], "proforma": [proforma]}.get(type, [])
+        return _page(docs, last_page=1, total=len(docs), current_page=page)
+
+    def fn_empty(*, page, **kwargs):
+        return _page([], last_page=1, total=0, current_page=page)
+
+    import unittest.mock as m
+    with m.patch.object(server.issued_api, "list_issued_documents", side_effect=fn_issued), \
+         m.patch.object(server.received_api, "list_received_documents", side_effect=fn_empty):
+        out = asyncio.run(server.call_tool("get_situation", {"year": 2026}))
+
+    payload = json.loads(out[0].text)
+    assert payload["fatturato_netto"] == 1000
+    assert payload["incassato"] == 1000
+    assert payload["crediti_verso_clienti"] == 250
+    assert payload["da_incassare"] == 250
+    assert payload["prossime_scadenze"][0]["document_type"] == "proforma"
+
+
 def test_get_situation_flags_truncation(server_module, monkeypatch):
     """If a list exceeds the page cap, get_situation must warn that its totals
     understate reality instead of looking complete."""

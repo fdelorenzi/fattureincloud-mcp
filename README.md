@@ -10,7 +10,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 
 > ⚠️ **Unofficial integration.** Not affiliated with, endorsed by, or sponsored by TeamSystem S.p.A., owner of the FattureInCloud trademark. The trademark is used here for descriptive purposes only.
 
-## Features (40 tools)
+## Features (50 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -23,7 +23,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `update_client` | Update an existing client |
 | `create_invoice` | Create a draft invoice (optional `revenue_center`) |
 | `create_self_own_invoice` | Create a draft autofattura propria (`self_own_invoice`); `client_id` points to the company's own registry entry (needed for its VAT / tax code). Scope `issued_documents.self_invoices` |
-| `create_self_supplier_invoice` | Create a draft autofattura per fornitore (`self_supplier_invoice`). Scope `issued_documents.self_invoices` |
+| `create_self_supplier_invoice` | Create a supplier self-invoice with explicit `TD17`/`TD18`/`TD19`, `DatiFattureCollegate`, and supplier tax regime. Scope `issued_documents.self_invoices` |
 | `create_credit_note` | Create a draft credit note (optional `revenue_center`) |
 | `create_proforma` | Create a draft proforma (optional `revenue_center`) |
 | `convert_proforma_to_invoice` | Convert a proforma into a draft electronic invoice (optional `revenue_center`) |
@@ -38,19 +38,25 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `create_received_document` | Create a passive document / expense / received self-invoice (`type=self_invoice`, optional `cost_center`) |
 | `update_received_document` | Update a passive document / expense (partial; recomputes gross) |
 | `delete_received_document` | Delete a passive document / expense (irreversible) |
+| `upload_received_document_attachment` | Upload a local file and return its token; optionally attach it to an existing received document |
+| `delete_received_document_attachment` | Remove an attachment from a received document (irreversible) |
 | `list_suppliers` | List suppliers (anagrafica) with optional filter. Scope `suppliers` |
 | `create_supplier` | Create a new supplier. Scope `suppliers` |
 | `update_supplier` | Update an existing supplier. Scope `suppliers` |
 | `list_cost_centers` | List configured cost / revenue centers |
 | `list_payment_accounts` | List payment accounts (banks, cash, virtual legs like Wise EUR/USD/GBP) with their `id` |
 | `register_payment` | Mark a document's open installments as paid against a payment account (issued or received; full balance by default, or a single installment via `amount`) |
+| `change_payment_account` | Move registered payments to another payment account, selected by source account or `payment_id` (supports preview) |
+| `edit_payment` | Edit date/account or change status (`paid`/`not_paid`; also `reversed` for issued documents) by `payment_id` (supports preview). `reversed` only changes the installment: issue any credit note separately |
+| `delete_payment` | Delete one payment/installment by `payment_id` from an issued or received document while preserving the remaining schedule (supports preview; destructive) |
+| `replace_payments` | Replace one payment with one or more paid installments in a single document update; validates accounts, dates, and exact total (supports preview) |
 | `list_cashbook_entries` | **Prima Nota / ledger**: chronological cash & bank movements over a date range (kind, in/out, amounts, accounts). Scope `cashbook` |
 | `get_cashbook_entry` | Detail of a single cashbook (prima nota) entry. Scope `cashbook` |
 | `create_cashbook_entry` | Add a **manual** prima nota movement (bank fees, transfers, interest; `type=in/out`). Scope `cashbook` |
 | `modify_cashbook_entry` | Edit a manual cashbook entry (refuses auto-generated entries). Scope `cashbook` |
 | `delete_cashbook_entry` | Delete a manual cashbook entry (refuses auto-generated entries). Scope `cashbook` |
 | `get_account_balance` | **Reconciliation view**: total in/out and net book movement for one payment account over a range (compare against your bank statement). Scope `cashbook` |
-| `list_f24` | List F24 tax payments (optional year/month). Scope `taxes` |
+| `list_f24`, `get_f24`, `create_f24`, `modify_f24`, `delete_f24` | Manage F24 tax payments. Scope `taxes` |
 | `list_receipts` | List receipts / corrispettivi (optional year/month). Scope `receipts` |
 | `get_situation` | Yearly dashboard: net revenue, collected, outstanding, costs, margin |
 | `check_numeration` | Verify invoice numbering continuity |

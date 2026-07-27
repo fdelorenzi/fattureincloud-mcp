@@ -121,6 +121,12 @@ def test_create_self_supplier_invoice_uses_counterparty_entity(server_module):
         out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
             "client_id": 5,
             "items": [{"name": "Reverse charge", "qty": 1, "net_price": 200, "vat_rate": 22}],
+            "e_invoice_type": "TD17",
+            "related_documents": [{
+                "id_documento": "MOCK-FOREIGN-INVOICE-001",
+                "date": "2026-02-15",
+            }],
+            "supplier_tax_regime": "RF18",
         }))
 
     result = json.loads(out[0].text)
@@ -131,6 +137,141 @@ def test_create_self_supplier_invoice_uses_counterparty_entity(server_module):
     assert body["type"] == "self_supplier_invoice"
     assert body["entity"]["name"] == "Fornitore Spa"
     assert body["e_invoice"] is True
+    assert body["ei_raw"] == {
+        "FatturaElettronicaBody": {
+            "DatiGenerali": {
+                "DatiGeneraliDocumento": {"TipoDocumento": "TD17"},
+                "DatiFattureCollegate": [{
+                    "IdDocumento": "MOCK-FOREIGN-INVOICE-001",
+                    "Data": "2026-02-15",
+                }],
+            },
+        },
+        "FatturaElettronicaHeader": {
+            "CedentePrestatore": {
+                "DatiAnagrafici": {"RegimeFiscale": "RF18"},
+            },
+        },
+    }
+    assert result["e_invoice_type"] == "TD17"
+
+
+@pytest.mark.parametrize("document_type", ["TD17", "TD18", "TD19"])
+def test_create_self_supplier_invoice_supports_reverse_charge_types(
+    server_module, document_type
+):
+    server = server_module
+    fake_client = _obj_response({
+        "id": 5, "name": "Foreign Supplier", "ei_code": "0000000",
+    })
+
+    with patch.object(server.clients_api, "get_client", return_value=fake_client), \
+         patch.object(
+             server.issued_api,
+             "create_issued_document",
+             return_value=_obj_response({
+                 "id": 100, "number": 8, "type": "self_supplier_invoice",
+                 "date": "2026-05-31",
+             }),
+         ) as create:
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "client_id": 5,
+            "items": [{"name": "Reverse charge", "qty": 1, "net_price": 200,
+                       "vat_rate": 22}],
+            "e_invoice_type": document_type,
+            "related_documents": [{
+                "id_documento": "INV-2026-42",
+                "date": "2026-05-20",
+            }],
+        }))
+
+    assert json.loads(out[0].text)["success"] is True
+    raw = create.call_args.kwargs["create_issued_document_request"]["data"]["ei_raw"]
+    assert raw["FatturaElettronicaBody"]["DatiGenerali"][
+        "DatiGeneraliDocumento"
+    ]["TipoDocumento"] == document_type
+    assert raw["FatturaElettronicaHeader"]["CedentePrestatore"][
+        "DatiAnagrafici"
+    ]["RegimeFiscale"] == "RF18"
+
+
+def test_create_self_supplier_invoice_rejects_bad_related_date(server_module):
+    server = server_module
+    with patch.object(server.issued_api, "create_issued_document") as create:
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "client_id": 5,
+            "items": [{"name": "X", "qty": 1, "net_price": 10, "vat_rate": 22}],
+            "e_invoice_type": "TD18",
+            "related_documents": [{
+                "id_documento": "INV-1",
+                "date": "31/03/2026",
+            }],
+        }))
+    result = json.loads(out[0].text)
+    assert result["success"] is False
+    assert "YYYY-MM-DD" in result["error"]
+    create.assert_not_called()
+
+
+def test_self_supplier_invoice_schema_requires_fiscal_xml_fields(server_module):
+    tools = asyncio.run(server_module.list_tools())
+    tool = next(t for t in tools if t.name == "create_self_supplier_invoice")
+    schema = tool.inputSchema
+
+    assert {"e_invoice_type", "related_documents"} <= set(schema["required"])
+    assert schema["properties"]["e_invoice_type"]["enum"] == [
+        "TD17", "TD18", "TD19",
+    ]
+    related = schema["properties"]["related_documents"]
+    assert related["minItems"] == 1
+    assert set(related["items"]["required"]) == {"id_documento", "date"}
+    assert related["items"]["additionalProperties"] is False
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error_fragment"),
+    [
+        ({"e_invoice_type": None}, "e_invoice_type è obbligatorio"),
+        ({"e_invoice_type": "TD20"}, "non valido"),
+        ({"related_documents": []}, "almeno una fattura"),
+        ({
+            "related_documents": [{
+                "id_documento": "",
+                "date": "2026-01-10",
+            }],
+        }, "id_documento"),
+        ({"supplier_tax_regime": "18"}, "formato RF"),
+    ],
+)
+def test_self_supplier_invoice_rejects_incomplete_fiscal_xml_before_api(
+    server_module, overrides, error_fragment
+):
+    server = server_module
+    arguments = {
+        "client_id": 7001,
+        "items": [{
+            "name": "Mock cross-border service",
+            "qty": 1,
+            "net_price": 50,
+            "vat_rate": 22,
+        }],
+        "e_invoice_type": "TD17",
+        "related_documents": [{
+            "id_documento": "MOCK-INV-9001",
+            "date": "2026-01-10",
+        }],
+    }
+    arguments.update(overrides)
+
+    with patch.object(server.issued_api, "create_issued_document") as create:
+        out = asyncio.run(server.call_tool(
+            "create_self_supplier_invoice", arguments
+        ))
+
+    result = json.loads(out[0].text)
+    assert result["success"] is False
+    assert error_fragment in result["error"]
+    create.assert_not_called()
 
 
 def test_self_own_invoice_revenue_center_validation(server_module):

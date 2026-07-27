@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 WISE = [
-    {"id": 10, "name": "Wise EUR", "type": "standard", "iban": "BE10", "virtual": True},
+    {"id": 10, "name": "Mock Account EUR", "type": "standard", "iban": "XX10", "virtual": True},
     {"id": 11, "name": "Bank IT", "type": "bank", "iban": "IT11", "virtual": False},
 ]
 
@@ -186,7 +186,7 @@ def test_get_account_balance_counts_only_matching_leg(server_module):
     entries = [
         {"id": "1", "type": "out", "amount_out": 40.0,
          "payment_account_out": {"id": 11, "name": "Bank IT"},
-         "amount_in": 40.0, "payment_account_in": {"id": 10, "name": "Wise EUR"},
+         "amount_in": 40.0, "payment_account_in": {"id": 10, "name": "Mock Account EUR"},
          "date": "2026-03-02"},
     ]
     with patch.object(server.info_api, "list_payment_accounts",

@@ -48,8 +48,8 @@ def _doc_response(payments):
 
 
 WISE = [
-    {"id": 10, "name": "Wise EUR", "iban": "BE10", "type": "bank", "virtual": False},
-    {"id": 11, "name": "Wise USD", "iban": "BE11", "type": "bank", "virtual": False},
+    {"id": 10, "name": "Mock Account EUR", "iban": "XX10", "type": "bank", "virtual": False},
+    {"id": 11, "name": "Mock Account USD", "iban": "XX11", "type": "bank", "virtual": False},
 ]
 
 
@@ -64,8 +64,8 @@ def test_list_payment_accounts_returns_accounts(server_module):
     result = json.loads(out[0].text)
     ids = {a["id"] for a in result}
     assert ids == {10, 11}
-    assert result[0]["name"] == "Wise EUR"
-    assert result[0]["iban"] == "BE10"
+    assert result[0]["name"] == "Mock Account EUR"
+    assert result[0]["iban"] == "XX10"
 
 
 # ---------------------------------------------------------------------------

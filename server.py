@@ -11,9 +11,11 @@ License: MIT
 import calendar
 import json
 import os
+from pathlib import Path
 import time
 import traceback
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 
 import fattureincloud_python_sdk as fic
@@ -213,6 +215,39 @@ def _account_ref(pa):
     return None
 
 
+def _normalize_f24(data):
+    """Return a stable JSON-friendly representation of an SDK F24 dict."""
+    status = _normalize_status(data.get("status")) or None
+    return {
+        "id": data.get("id"),
+        "due_date": str(data.get("due_date", ""))[:10],
+        "amount": data.get("amount"),
+        "status": status.lower() if status else None,
+        "description": data.get("description"),
+        "payment_account": _account_ref(data.get("payment_account")),
+        "attachment_url": data.get("attachment_url"),
+    }
+
+
+def _validate_f24_data(*, due_date, amount, status, payment_account_id=None):
+    """Validate money-critical F24 fields before sending a write request."""
+    try:
+        datetime.strptime(str(due_date), "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return "due_date deve essere in formato YYYY-MM-DD."
+    try:
+        parsed_amount = Decimal(str(amount))
+    except (InvalidOperation, TypeError, ValueError):
+        return "amount deve essere un numero positivo."
+    if not parsed_amount.is_finite() or parsed_amount <= 0:
+        return "amount deve essere un numero positivo."
+    if status not in ("paid", "not_paid", "reversed"):
+        return "status deve essere uno tra: paid, not_paid, reversed."
+    if status == "paid" and payment_account_id is None:
+        return "payment_account_id è obbligatorio quando status=paid."
+    return None
+
+
 def _normalize_cashbook_entry(d):
     """Flatten a Cashbook entry `to_dict()` into a stable, compact shape.
 
@@ -365,6 +400,136 @@ def _repoint_payments(orig_payments, *, to_account_id, from_account_id=None, pay
     return lines, changed
 
 
+def _edit_registered_payment(
+    orig_payments, *, payment_id, paid_date=None, payment_account_id=None,
+    status=None,
+):
+    """Rebuild ``payments_list`` editing one payment and its settlement state."""
+    lines = []
+    changed = []
+    target_found = False
+    for p in orig_payments:
+        line = preserve_payment(p)
+        current_status = _normalize_status(p.get("status")) or "not_paid"
+        current_date = str(p.get("paid_date") or "")[:10] or None
+        account = p.get("payment_account")
+        if hasattr(account, "to_dict"):
+            account = account.to_dict()
+        current_account_id = account.get("id") if isinstance(account, dict) else None
+        is_target = p.get("id") == payment_id
+        if is_target:
+            target_found = True
+        target_status = status or current_status
+        if is_target and target_status == "paid":
+            effective_date = paid_date or current_date
+            effective_account_id = payment_account_id or current_account_id
+            missing = []
+            if effective_date is None:
+                missing.append("paid_date")
+            if effective_account_id is None:
+                missing.append("payment_account_id")
+            if missing:
+                return None, [], (
+                    "Lo stato paid richiede " + " e ".join(missing) + "."
+                )
+        else:
+            effective_date = None
+            effective_account_id = None
+        date_changes = (
+            target_status == "paid"
+            and paid_date is not None
+            and current_date != paid_date
+        )
+        account_changes = (
+            target_status == "paid"
+            and
+            payment_account_id is not None
+            and current_account_id != payment_account_id
+        )
+        status_changes = is_target and target_status != current_status
+        if is_target and (status_changes or date_changes or account_changes):
+            change = {
+                "payment_id": p.get("id"),
+                "amount": p.get("amount", 0),
+            }
+            if status_changes:
+                line["status"] = target_status
+                change["from_status"] = current_status
+                change["to_status"] = target_status
+            if target_status == "paid":
+                if date_changes or status_changes:
+                    line["paid_date"] = effective_date
+                    if date_changes:
+                        change["from_paid_date"] = current_date
+                        change["to_paid_date"] = effective_date
+                if account_changes or status_changes:
+                    line["payment_account"] = {"id": effective_account_id}
+                    if account_changes:
+                        change["from_payment_account_id"] = current_account_id
+                        change["to_payment_account_id"] = effective_account_id
+            else:
+                line.pop("paid_date", None)
+                line.pop("payment_account", None)
+                if current_date is not None:
+                    change["cleared_paid_date"] = current_date
+                if current_account_id is not None:
+                    change["cleared_payment_account_id"] = current_account_id
+            changed.append(change)
+        lines.append(line)
+    if not target_found:
+        return lines, [], f"Pagamento {payment_id} non trovato."
+    return lines, changed, None
+
+
+def _delete_payment(orig_payments, *, payment_id):
+    """Remove one payment by id while preserving every other schedule line."""
+    lines = []
+    deleted = None
+    for payment in orig_payments:
+        if payment.get("id") == payment_id and deleted is None:
+            account = payment.get("payment_account")
+            if hasattr(account, "to_dict"):
+                account = account.to_dict()
+            deleted = {
+                "payment_id": payment.get("id"),
+                "amount": payment.get("amount", 0),
+                "status": _normalize_status(payment.get("status")) or "not_paid",
+                "paid_date": str(payment.get("paid_date") or "")[:10] or None,
+                "payment_account_id": (
+                    account.get("id") if isinstance(account, dict) else None
+                ),
+            }
+            continue
+        lines.append(preserve_payment(payment))
+    return lines, deleted
+
+
+def _replace_payment(orig_payments, *, payment_id, replacements):
+    """Replace one schedule line in place, preserving every other payment."""
+    lines = []
+    original = None
+    for payment in orig_payments:
+        if payment.get("id") != payment_id or original is not None:
+            lines.append(preserve_payment(payment))
+            continue
+
+        original = preserve_payment(payment)
+        default_due_date = original.get("due_date", "")
+        payment_terms = original.get("payment_terms")
+        for replacement in replacements:
+            line = {
+                "amount": replacement["amount"],
+                "due_date": replacement.get("due_date") or default_due_date,
+                "status": "paid",
+                "paid_date": replacement["paid_date"],
+                "payment_account": {"id": replacement["payment_account_id"]},
+            }
+            if payment_terms is not None:
+                line["payment_terms"] = payment_terms
+            lines.append(line)
+    return lines, original
+
+
 # FIC v2 paginates every list endpoint (1-based pages) and returns last_page /
 # total in the response body. Reading only the first page silently truncates the
 # result — the defect this guards against. Cap the number of pages we will walk so
@@ -475,9 +640,94 @@ def build_items_list(items_data, negate=False):
     return items_list
 
 
+def fetch_vat_types():
+    """Return the company's usable VAT types as plain dictionaries."""
+    response = info_api.list_vat_types(company_id=COMPANY_ID, fieldset="detailed")
+    result = []
+    for vat_type in response.data or []:
+        value = vat_type.to_dict() if hasattr(vat_type, "to_dict") else dict(vat_type)
+        if not value.get("is_disabled", False):
+            result.append(value)
+    return result
+
+
+def build_update_items_list(items_data):
+    """Build issued-document lines using real FIC VAT type ids.
+
+    FIC's ``VatType.value`` is read-only: sending ``{"id": 0, "value": 0}``
+    does not select a zero-rated nature code.  A rate is therefore only a
+    convenience lookup and must resolve to exactly one configured VAT type.
+    """
+    allowed_keys = {"name", "description", "qty", "net_price", "vat_id", "vat_rate"}
+    vat_types = None
+    result = []
+
+    for index, item in enumerate(items_data):
+        unknown = sorted(set(item) - allowed_keys)
+        if unknown:
+            raise ValueError(
+                f"Riga {index + 1}: campi non supportati: {', '.join(unknown)}"
+            )
+        if "vat_id" in item and "vat_rate" in item:
+            raise ValueError(
+                f"Riga {index + 1}: specificare uno solo tra vat_id e vat_rate"
+            )
+        if "vat_id" in item:
+            vat_id = item["vat_id"]
+            vat_value = None
+        elif "vat_rate" in item:
+            rate = item["vat_rate"]
+            if vat_types is None:
+                vat_types = fetch_vat_types()
+            matches = [v for v in vat_types if v.get("value") == rate]
+            if len(matches) != 1:
+                ids = [v.get("id") for v in matches]
+                detail = f" (vat_id disponibili: {ids})" if matches else ""
+                raise ValueError(
+                    f"Riga {index + 1}: vat_rate {rate} non identifica un solo "
+                    f"codice IVA{detail}; usare vat_id"
+                )
+            vat_id = matches[0]["id"]
+            vat_value = matches[0].get("value", 0)
+        else:
+            raise ValueError(
+                f"Riga {index + 1}: vat_id o vat_rate è obbligatorio"
+            )
+
+        result.append({
+            "name": item["name"],
+            "description": item.get("description", ""),
+            "qty": item["qty"],
+            "net_price": item["net_price"],
+            # ``value`` is retained only for the local total calculation and
+            # removed before the API request (it is read-only in FIC).
+            "vat": {"id": vat_id, "value": vat_value},
+        })
+    return result
+
+
+def preserve_payment(payment):
+    """Serialize an issued payment without erasing accounting metadata."""
+    result = {
+        "amount": payment.get("amount", 0),
+        "due_date": str(payment.get("due_date", ""))[:10],
+        "status": _normalize_status(payment.get("status")) or "not_paid",
+    }
+    for key in ("id", "paid_date", "payment_terms", "ei_raw"):
+        if payment.get(key) is not None:
+            result[key] = payment[key]
+    account = payment.get("payment_account")
+    if hasattr(account, "to_dict"):
+        account = account.to_dict()
+    if account is not None:
+        result["payment_account"] = account
+    return result
+
+
 def build_issued_document(doc_type, client_id, items_data, date_str, payment_days,
                           visible_subject, negate_prices=False, source_invoice_id=None,
-                          revenue_center=None):
+                          revenue_center=None, e_invoice_type=None,
+                          related_documents=None, supplier_tax_regime=None):
     # Every issued document — autofatture proprie included — needs a recipient
     # entity carrying valid fiscal data (vat_number / tax_code), otherwise the
     # e-invoice is rejected by SDI. For an "autofattura propria" the recipient is
@@ -532,6 +782,30 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
     if doc_type in ("invoice", "credit_note", "self_own_invoice", "self_supplier_invoice"):
         body_data["e_invoice"] = True
         body_data["ei_data"] = {"payment_method": "MP05"}
+    if doc_type == "self_supplier_invoice":
+        body_data["ei_raw"] = {
+            "FatturaElettronicaBody": {
+                "DatiGenerali": {
+                    "DatiGeneraliDocumento": {
+                        "TipoDocumento": e_invoice_type,
+                    },
+                    "DatiFattureCollegate": [
+                        {
+                            "IdDocumento": str(document["id_documento"]),
+                            "Data": document["date"],
+                        }
+                        for document in related_documents
+                    ],
+                },
+            },
+            "FatturaElettronicaHeader": {
+                "CedentePrestatore": {
+                    "DatiAnagrafici": {
+                        "RegimeFiscale": supplier_tax_regime,
+                    },
+                },
+            },
+        }
     if source_invoice_id:
         body_data["original_document"] = {"id": source_invoice_id}
 
@@ -557,6 +831,10 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
         result["revenue_center"] = revenue_center
     if source_invoice_id:
         result["linked_to_invoice"] = source_invoice_id
+    if e_invoice_type:
+        result["e_invoice_type"] = e_invoice_type
+        result["related_documents"] = related_documents
+        result["supplier_tax_regime"] = supplier_tax_regime
     return result, None
 
 
@@ -564,12 +842,14 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
 async def list_tools():
     item_schema = {
         "type": "object",
+        "additionalProperties": False,
         "properties": {
             "name": {"type": "string", "description": "Nome prodotto/servizio"},
             "description": {"type": "string", "description": "Descrizione estesa"},
             "qty": {"type": "number", "description": "Quantità"},
             "net_price": {"type": "number", "description": "Prezzo netto unitario (sempre positivo)"},
-            "vat_rate": {"type": "number", "description": "Aliquota IVA (es. 22)"}
+            "vat_rate": {"type": "number", "description": "Aliquota IVA (es. 22). Se più codici hanno la stessa aliquota, usare vat_id."},
+            "vat_id": {"type": "integer", "description": "ID del codice IVA FIC (necessario per aliquote 0% con natura specifica)"}
         },
         "required": ["name", "qty", "net_price"]
     }
@@ -770,7 +1050,7 @@ async def list_tools():
         ),
         Tool(
             name="create_self_supplier_invoice",
-            description="Crea autofattura per fornitore (self_supplier_invoice, bozza) — l'azienda figura come cliente e la controparte come fornitore. Documento elettronico inviabile allo SDI. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire. Richiede scope OAuth issued_documents.self_invoices.",
+            description="Crea autofattura per fornitore (self_supplier_invoice, bozza) completa dei dati XML fiscali: TipoDocumento TD17/TD18/TD19 e DatiFattureCollegate. TD17: servizi dall'estero; TD18: beni intra-UE; TD19: beni da soggetti non residenti ex art. 17 c.2. L'azienda figura come cliente e la controparte come fornitore. IMPORTANTE: la scelta fiscale va confermata dall'utente/commercialista prima dell'esecuzione. Richiede scope OAuth issued_documents.self_invoices.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -779,9 +1059,33 @@ async def list_tools():
                     "date": {"type": "string", "description": "Data YYYY-MM-DD (default: oggi)"},
                     "payment_days": {"type": "integer", "description": "Giorni pagamento (default: 30)"},
                     "visible_subject": {"type": "string", "description": "Oggetto visibile"},
-                    "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, deve esistere — vedi list_cost_centers)"}
+                    "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, deve esistere — vedi list_cost_centers)"},
+                    "e_invoice_type": {
+                        "type": "string",
+                        "enum": ["TD17", "TD18", "TD19"],
+                        "description": "TipoDocumento XML: TD17 servizi esteri, TD18 beni intra-UE, TD19 beni da non residenti ex art. 17 c.2"
+                    },
+                    "related_documents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Estremi della fattura estera da inserire in DatiFattureCollegate",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "id_documento": {"type": "string", "minLength": 1, "description": "Numero/identificativo della fattura collegata"},
+                                "date": {"type": "string", "description": "Data fattura collegata YYYY-MM-DD"}
+                            },
+                            "required": ["id_documento", "date"]
+                        }
+                    },
+                    "supplier_tax_regime": {
+                        "type": "string",
+                        "pattern": "^RF[0-9]{2}$",
+                        "description": "RegimeFiscale XML del cedente/prestatore (default RF18)"
+                    }
                 },
-                "required": ["client_id", "items"]
+                "required": ["client_id", "items", "e_invoice_type", "related_documents"]
             },
             annotations=_ann(),
         ),
@@ -837,13 +1141,14 @@ async def list_tools():
         ),
         Tool(
             name="update_document",
-            description="Modifica parziale di un documento BOZZA (fattura, NDC, proforma). Passa solo i campi da aggiornare. Funziona solo su documenti non ancora inviati allo SDI. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire.",
+            description="Modifica parziale di un documento non bloccato e non ancora inviato allo SDI (fattura, NDC, proforma). Passa solo i campi da aggiornare. Le righe richiedono vat_id oppure un vat_rate non ambiguo. I pagamenti pagati sono preservati e una modifica che renderebbe incoerente il loro totale viene rifiutata. Usa preview=true per calcolare la richiesta senza scrivere. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire (preview escluso).",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "document_id": {"type": "integer", "description": "ID documento da modificare"},
                     "date": {"type": "string", "description": "Nuova data YYYY-MM-DD (opzionale)"},
                     "visible_subject": {"type": "string", "description": "Nuovo oggetto visibile (opzionale)"},
+                    "currency": {"type": "string", "description": "Nuova valuta documento ISO 4217 (es. EUR). Se omessa mantiene la valuta corrente."},
                     "payment_days": {"type": "integer", "description": "Nuovi giorni pagamento (opzionale)"},
                     "items": {
                         "type": "array",
@@ -851,6 +1156,7 @@ async def list_tools():
                         "description": "Nuove righe documento (opzionale). Per NDC, importi sempre positivi."
                     },
                     "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, mantiene quello esistente se non passato)"}
+                    ,"preview": {"type": "boolean", "description": "Calcola e mostra la modifica senza scrivere (default: false)"}
                 },
                 "required": ["document_id"]
             },
@@ -947,7 +1253,7 @@ async def list_tools():
         ),
         Tool(
             name="get_situation",
-            description="Dashboard anno: fatturato netto (fatture - NDC), incassato, da incassare, costi, margine. Supporta filtro per cliente.",
+            description="Dashboard annuale per competenza, allineato ai KPI FIC: fatturato netto (fatture - NDC), utile e indice di redditività, incassato, crediti verso clienti al lordo IVA (rate aperte di fatture e proforma), costi, pagato e debiti verso fornitori. Supporta filtro per cliente.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1015,6 +1321,70 @@ async def list_tools():
             annotations=_ann(),
         ),
         Tool(
+            name="edit_payment",
+            description="Modifica una rata senza crearne una nuova. Seleziona tramite payment_id e consente di correggere paid_date/payment_account_id o cambiare status: paid e not_paid per documenti ricevuti; paid, not_paid e reversed per documenti emessi. Passando a not_paid/reversed rimuove data e conto; passando a paid richiede entrambi. ATTENZIONE: reversed modifica solo lo stato della rata e NON crea né sostituisce una nota di credito, che va emessa separatamente. Preserva importo e tutte le altre rate. Usa preview=true per verificare senza scrivere. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma prima dell'esecuzione (preview escluso).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento"},
+                    "payment_id": {"type": "integer", "description": "ID della rata già pagata da modificare"},
+                    "paid_date": {"type": "string", "description": "Nuova data pagamento YYYY-MM-DD (opzionale)"},
+                    "payment_account_id": {"type": "integer", "description": "Nuovo conto di pagamento (opzionale; vedi list_payment_accounts)"},
+                    "status": {"type": "string", "enum": ["paid", "not_paid", "reversed"], "description": "Nuovo stato. reversed è ammesso solo per documenti emessi e non sostituisce una nota di credito, che va emessa separatamente."},
+                    "document_type": {"type": "string", "description": "received (default) o issued"},
+                    "preview": {"type": "boolean", "description": "Se true, mostra le modifiche senza scrivere. Default false."},
+                },
+                "required": ["document_id", "payment_id"],
+            },
+            annotations=_ann(),
+        ),
+        Tool(
+            name="delete_payment",
+            description="Elimina una singola rata/pagamento da un documento tramite payment_id, preservando tutte le altre righe della lista pagamenti. Funziona su documenti ricevuti (document_type=received, default) ed emessi (issued). Usa preview=true per verificare senza scrivere. ATTENZIONE: è un'operazione distruttiva e può rendere la somma delle rate diversa dal totale documento; chiedere sempre conferma prima dell'esecuzione (preview escluso).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento"},
+                    "payment_id": {"type": "integer", "description": "ID della rata/pagamento da eliminare"},
+                    "document_type": {"type": "string", "description": "received (default) o issued"},
+                    "preview": {"type": "boolean", "description": "Se true, mostra la cancellazione senza scrivere. Default false."},
+                },
+                "required": ["document_id", "payment_id"],
+            },
+            annotations=_ann(destructive=True, idempotent=True),
+        ),
+        Tool(
+            name="replace_payments",
+            description="Sostituisce una singola rata identificata da payment_id con una o più rate pagate in UNA sola modifica del documento, preservando tutte le altre rate. Ogni replacement richiede amount, payment_account_id e paid_date; la somma deve coincidere esattamente con l'importo originale. Funziona su documenti ricevuti (default) ed emessi. Usa preview=true per validare senza scrivere. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma prima dell'esecuzione.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento"},
+                    "payment_id": {"type": "integer", "description": "ID della rata da sostituire"},
+                    "replacements": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Nuove rate pagate; la somma degli importi deve uguagliare la rata originale",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "amount": {"type": "number", "exclusiveMinimum": 0},
+                                "payment_account_id": {"type": "integer"},
+                                "paid_date": {"type": "string", "description": "YYYY-MM-DD"},
+                                "due_date": {"type": "string", "description": "YYYY-MM-DD; default: scadenza originale"},
+                            },
+                            "required": ["amount", "payment_account_id", "paid_date"],
+                        },
+                    },
+                    "document_type": {"type": "string", "description": "received (default) o issued"},
+                    "preview": {"type": "boolean", "description": "Valida e mostra la sostituzione senza scrivere"},
+                },
+                "required": ["document_id", "payment_id", "replacements"],
+            },
+            annotations=_ann(),
+        ),
+        Tool(
             name="get_received_document",
             description="Dettaglio documento ricevuto per ID (fattura passiva, NDC passiva, autofattura ricevuta). Funziona con qualsiasi tipo di documento ricevuto. Read-only.",
             inputSchema={
@@ -1028,7 +1398,7 @@ async def list_tools():
         ),
         Tool(
             name="create_received_document",
-            description="Crea documento passivo (spesa/fattura ricevuta, NDC passiva, autofattura ricevuta) registrando una spesa. L'autofattura ricevuta (self_invoice) richiede lo scope OAuth received_documents. IMPORTANTE: Chiedere conferma all'utente prima di eseguire.",
+            description="Crea documento passivo (spesa/fattura ricevuta, NDC passiva, autofattura ricevuta) registrando una spesa. Può associare un file già caricato tramite attachment_token (ottenuto da upload_received_document_attachment). L'autofattura ricevuta (self_invoice) richiede lo scope OAuth received_documents. IMPORTANTE: Chiedere conferma all'utente prima di eseguire.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1040,7 +1410,8 @@ async def list_tools():
                     "amount_vat": {"type": "number", "description": "Importo IVA"},
                     "category": {"type": "string", "description": "Categoria spesa (opzionale)"},
                     "description": {"type": "string", "description": "Descrizione/oggetto (opzionale)"},
-                    "cost_center": {"type": "string", "description": "Centro di costo (opzionale, deve esistere — vedi list_cost_centers)"}
+                    "cost_center": {"type": "string", "description": "Centro di costo (opzionale, deve esistere — vedi list_cost_centers)"},
+                    "attachment_token": {"type": "string", "description": "Token di un allegato già caricato con upload_received_document_attachment (opzionale)"}
                 },
                 "required": ["supplier_name", "amount_net"]
             },
@@ -1079,6 +1450,32 @@ async def list_tools():
             annotations=_ann(destructive=True, idempotent=True),
         ),
         Tool(
+            name="upload_received_document_attachment",
+            description="Carica un file nell'area allegati FIC e restituisce attachment_token, utilizzabile in create_received_document. Se document_id è presente, associa subito il file a quel documento esistente (sostituendo l'eventuale allegato). Formati: png, jpg, gif, pdf, zip, xls, xlsx, doc, docx. IMPORTANTE: chiedere conferma prima di eseguire.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento ricevuto a cui associare subito il file (opzionale)"},
+                    "file_path": {"type": "string", "description": "Percorso locale assoluto del file da caricare"},
+                    "filename": {"type": "string", "description": "Nome file da mostrare in FattureInCloud (opzionale; default: nome del file locale)"}
+                },
+                "required": ["file_path"]
+            },
+            annotations=_ann(),
+        ),
+        Tool(
+            name="delete_received_document_attachment",
+            description="Rimuove l'allegato dal documento ricevuto senza eliminare il documento. ATTENZIONE: azione irreversibile — chiedere SEMPRE conferma esplicita.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del documento ricevuto"}
+                },
+                "required": ["document_id"]
+            },
+            annotations=_ann(destructive=True, idempotent=True),
+        ),
+        Tool(
             name="list_f24",
             description="Lista modelli F24 (versamenti fiscali) — parte della vista di libro/ledger. Filtri opzionali year e month applicati lato client sulla scadenza (due_date). Ritorna {count, total, returned_count, last_page, truncated, f24[]}.",
             inputSchema={
@@ -1089,6 +1486,65 @@ async def list_tools():
                 }
             },
             annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="get_f24",
+            description="Dettaglio di un modello F24 per ID. Richiede scope OAuth taxes.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del modello F24"}
+                },
+                "required": ["document_id"]
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="create_f24",
+            description="Crea un modello F24. Stato ammesso: not_paid (default), paid o reversed. Per status=paid è obbligatorio payment_account_id. IMPORTANTE: scrive sui dati fiscali reali — chiedere conferma prima di eseguire. Richiede scope OAuth taxes.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "due_date": {"type": "string", "description": "Data di scadenza YYYY-MM-DD"},
+                    "amount": {"type": "number", "description": "Importo positivo"},
+                    "status": {"type": "string", "description": "not_paid (default), paid o reversed"},
+                    "payment_account_id": {"type": "integer", "description": "ID conto di pagamento; obbligatorio se paid (vedi list_payment_accounts)"},
+                    "description": {"type": "string", "description": "Descrizione opzionale"},
+                    "attachment_token": {"type": "string", "description": "Token allegato F24 già caricato (opzionale)"}
+                },
+                "required": ["due_date", "amount"]
+            },
+            annotations=_ann(),
+        ),
+        Tool(
+            name="modify_f24",
+            description="Modifica un modello F24 preservando tutti i campi non forniti. Stato ammesso: not_paid, paid o reversed; per paid serve un conto di pagamento. IMPORTANTE: scrive sui dati fiscali reali — chiedere conferma prima di eseguire. Richiede scope OAuth taxes.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del modello F24"},
+                    "due_date": {"type": "string", "description": "Nuova scadenza YYYY-MM-DD (opzionale)"},
+                    "amount": {"type": "number", "description": "Nuovo importo positivo (opzionale)"},
+                    "status": {"type": "string", "description": "Nuovo stato: not_paid, paid o reversed (opzionale)"},
+                    "payment_account_id": {"type": "integer", "description": "Nuovo conto di pagamento (opzionale; necessario se paid)"},
+                    "description": {"type": "string", "description": "Nuova descrizione (opzionale)"},
+                    "attachment_token": {"type": "string", "description": "Nuovo token allegato (opzionale)"}
+                },
+                "required": ["document_id"]
+            },
+            annotations=_ann(idempotent=True),
+        ),
+        Tool(
+            name="delete_f24",
+            description="Elimina un modello F24. ATTENZIONE: azione irreversibile — chiedere SEMPRE conferma esplicita. Richiede scope OAuth taxes.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID del modello F24 da eliminare"}
+                },
+                "required": ["document_id"]
+            },
+            annotations=_ann(destructive=True, idempotent=True),
         ),
         Tool(
             name="list_receipts",
@@ -1514,6 +1970,46 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "create_self_supplier_invoice":
+            e_invoice_type = arguments.get("e_invoice_type")
+            if not e_invoice_type:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "e_invoice_type è obbligatorio: scegliere TD17, TD18 o TD19."
+                }, ensure_ascii=False))]
+            if e_invoice_type not in ("TD17", "TD18", "TD19"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "e_invoice_type non valido: usare TD17, TD18 o TD19."
+                }, ensure_ascii=False))]
+            related_documents = arguments.get("related_documents")
+            if not isinstance(related_documents, list) or not related_documents:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "related_documents deve contenere almeno una fattura collegata."
+                }, ensure_ascii=False))]
+            for document in related_documents:
+                if not str(document.get("id_documento") or "").strip():
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": "Ogni fattura collegata richiede id_documento."
+                    }, ensure_ascii=False))]
+                try:
+                    datetime.strptime(document.get("date", ""), "%Y-%m-%d")
+                except (TypeError, ValueError):
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": "La data di ogni fattura collegata deve essere YYYY-MM-DD."
+                    }, ensure_ascii=False))]
+            supplier_tax_regime = arguments.get("supplier_tax_regime", "RF18")
+            if (
+                len(supplier_tax_regime) != 4
+                or not supplier_tax_regime.startswith("RF")
+                or not supplier_tax_regime[2:].isdigit()
+            ):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "supplier_tax_regime deve avere formato RF seguito da due cifre."
+                }, ensure_ascii=False))]
             result, error = build_issued_document(
                 doc_type="self_supplier_invoice",
                 client_id=arguments["client_id"],
@@ -1522,6 +2018,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 payment_days=arguments.get("payment_days", 30),
                 visible_subject=arguments.get("visible_subject", ""),
                 revenue_center=arguments.get("revenue_center"),
+                e_invoice_type=e_invoice_type,
+                related_documents=related_documents,
+                supplier_tax_regime=supplier_tax_regime,
             )
             if error:
                 return [TextContent(type="text", text=json.dumps({"success": False, "error": error}, ensure_ascii=False))]
@@ -1668,6 +2167,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     "success": False,
                     "error": f"Impossibile modificare: documento già inviato allo SDI. Stato: {current_status}"
                 }, ensure_ascii=False))]
+            if orig.get("locked"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "Impossibile modificare: il documento è bloccato in Fatture in Cloud"
+                }, ensure_ascii=False))]
 
             doc_type = orig.get("type", "invoice")
             is_credit_note = (doc_type == "credit_note")
@@ -1676,7 +2180,12 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             visible_subject = arguments.get("visible_subject") if "visible_subject" in arguments else (orig.get("visible_subject") or "")
 
             if "items" in arguments:
-                items_list = build_items_list(arguments["items"], negate=False)
+                try:
+                    items_list = build_update_items_list(arguments["items"])
+                except ValueError as exc:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False, "error": str(exc)
+                    }, ensure_ascii=False))]
             else:
                 items_list = []
                 for i in orig.get("items_list", []):
@@ -1685,7 +2194,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         "description": i.get("description", ""),
                         "qty": i.get("qty"),
                         "net_price": abs(i.get("net_price", 0)),
-                        "vat": {"id": 0, "value": i.get("vat", {}).get("value", 22)}
+                        "vat": {
+                            "id": i.get("vat", {}).get("id"),
+                            "value": i.get("vat", {}).get("value", 0),
+                        }
                     })
 
             if "payment_days" in arguments:
@@ -1696,10 +2208,31 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
             invoice_date = datetime.strptime(date_str[:10], "%Y-%m-%d")
             due_date = invoice_date + timedelta(days=payment_days)
-            total_abs = sum(
-                abs(i["qty"] * i["net_price"]) * (1 + i["vat"]["value"] / 100)
-                for i in items_list
-            )
+            calculated_totals = None
+            if all(i["vat"].get("value") is not None for i in items_list):
+                total_abs = sum(
+                    abs(i["qty"] * i["net_price"]) * (1 + i["vat"]["value"] / 100)
+                    for i in items_list
+                )
+            else:
+                totals_items = []
+                for item in items_list:
+                    totals_item = dict(item)
+                    totals_item["vat"] = {"id": item["vat"]["id"]}
+                    totals_items.append(totals_item)
+                totals_response = issued_api.get_existing_issued_document_totals(
+                    company_id=COMPANY_ID,
+                    document_id=doc_id,
+                    get_existing_issued_document_totals_request={
+                        "data": {"items_list": totals_items}
+                    },
+                )
+                calculated_totals = totals_response.data.to_dict()
+                total_abs = calculated_totals.get("amount_due")
+                if total_abs is None:
+                    raise ValueError(
+                        "Fatture in Cloud non ha restituito amount_due nel calcolo totali"
+                    )
             result_total = -total_abs if is_credit_note else total_abs
 
             client_id = orig.get("entity", {}).get("id")
@@ -1718,19 +2251,69 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         "error": f"revenue_center '{revenue_center}' non esiste. Disponibili: {known}."
                     }, ensure_ascii=False))]
 
+            orig_payments = [preserve_payment(p) for p in (orig.get("payments_list") or [])]
+            old_due = round(sum(float(p.get("amount", 0)) for p in orig_payments), 2)
+            new_due = round(total_abs, 2)
+            paid_payments = [
+                p for p in orig_payments if _normalize_status(p.get("status")) == "paid"
+            ]
+            if paid_payments and old_due != new_due:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": (
+                        "La modifica cambierebbe il totale da "
+                        f"{old_due:.2f} a {new_due:.2f}, ma il documento contiene "
+                        "pagamenti PAGATI. Nessuna modifica eseguita; correggere o "
+                        "stornare esplicitamente i pagamenti prima di aggiornare le righe."
+                    )
+                }, ensure_ascii=False))]
+
+            payments_list = orig_payments
+            if not payments_list:
+                payments_list = [{
+                    "amount": new_due,
+                    "due_date": due_date.strftime("%Y-%m-%d"),
+                    "status": "not_paid",
+                    "payment_terms": {"days": payment_days, "type": "standard"},
+                }]
+            elif old_due != new_due:
+                unpaid = [
+                    idx for idx, p in enumerate(payments_list)
+                    if _normalize_status(p.get("status")) != "paid"
+                ]
+                if not unpaid:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": "Impossibile riallineare il totale: non esistono rate non pagate"
+                    }, ensure_ascii=False))]
+                idx = unpaid[-1]
+                payments_list[idx]["amount"] = round(
+                    float(payments_list[idx].get("amount", 0)) + new_due - old_due, 2
+                )
+            if "payment_days" in arguments or "date" in arguments:
+                for payment in payments_list:
+                    if _normalize_status(payment.get("status")) != "paid":
+                        payment["due_date"] = due_date.strftime("%Y-%m-%d")
+                        payment["payment_terms"] = {"days": payment_days, "type": "standard"}
+
+            for item in items_list:
+                item["vat"].pop("value", None)
+
             body_data = {
                 "type": doc_type,
                 "entity": entity,
                 "date": date_str[:10],
                 "visible_subject": visible_subject,
                 "items_list": items_list,
-                "payments_list": [{
-                    "amount": round(total_abs, 2),
-                    "due_date": due_date.strftime("%Y-%m-%d"),
-                    "status": "not_paid",
-                    "payment_terms": {"days": payment_days, "type": "standard"}
-                }]
+                "payments_list": payments_list
             }
+            if "currency" in arguments:
+                body_data["currency"] = {
+                    "id": arguments["currency"].upper(),
+                    "exchange_rate": "1",
+                }
+            elif orig.get("currency"):
+                body_data["currency"] = orig["currency"]
             if revenue_center:
                 body_data["rc_center"] = revenue_center
             if doc_type in ("invoice", "credit_note"):
@@ -1738,6 +2321,23 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 body_data["ei_data"] = {"payment_method": "MP05"}
             if orig.get("original_document"):
                 body_data["original_document"] = orig["original_document"]
+
+            if arguments.get("preview", False):
+                if calculated_totals is None:
+                    totals_response = issued_api.get_existing_issued_document_totals(
+                        company_id=COMPANY_ID,
+                        document_id=doc_id,
+                        get_existing_issued_document_totals_request={"data": body_data},
+                    )
+                    calculated_totals = totals_response.data.to_dict()
+                return [TextContent(type="text", text=json.dumps({
+                    "success": True,
+                    "preview": True,
+                    "document_id": doc_id,
+                    "totals": calculated_totals,
+                    "payments": payments_list,
+                    "message": "Anteprima calcolata da Fatture in Cloud. Nessuna modifica effettuata."
+                }, indent=2, ensure_ascii=False, default=str))]
 
             response = issued_api.modify_issued_document(
                 company_id=COMPANY_ID,
@@ -1755,7 +2355,6 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "client": (client_data or {}).get("name", entity.get("name", "")),
                 "total": round(result_total, 2),
                 "type": doc_type,
-                "status": "bozza",
                 "message": f"Documento #{d.get('number')} aggiornato con successo."
             }
             if revenue_center:
@@ -1992,8 +2591,12 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 issued_api.list_issued_documents,
                 company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed"
             )
+            proforma_docs, proforma_meta = fetch_all_pages(
+                issued_api.list_issued_documents,
+                company_id=COMPANY_ID, type="proforma", q=q, fieldset="detailed"
+            )
 
-            totale_fatturato = totale_incassato = totale_ndc = 0
+            totale_fatturato = totale_incassato = totale_da_incassare = totale_ndc = 0
             fatture_non_pagate = []
 
             for doc in emesse_docs:
@@ -2003,10 +2606,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     continue
                 totale_fatturato += get_total_from_doc(d)
                 for p in d.get('payments_list', []):
-                    status = str(p.get('status', '')).replace('IssuedDocumentStatus.', '')
+                    status = _normalize_status(p.get('status'))
                     if status == 'paid':
                         totale_incassato += p.get('amount', 0)
                     elif status == 'not_paid':
+                        totale_da_incassare += p.get('amount', 0)
                         fatture_non_pagate.append({
                             "number": d.get("number"),
                             "client": client_name,
@@ -2023,19 +2627,73 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
             fatturato_netto = totale_fatturato - totale_ndc
 
-            totale_costi = 0
+            # FIC's "Crediti verso clienti" KPI explicitly includes proformas.
+            # They contribute to open customer credit, but never to revenue or
+            # collected invoice revenue.
+            for doc in proforma_docs:
+                d = doc.to_dict()
+                client_name = d.get('entity', {}).get('name', '') if d.get('entity') else ''
+                if client_filter and client_filter not in client_name.lower():
+                    continue
+                for payment in d.get("payments_list", []) or []:
+                    if _normalize_status(payment.get("status")) == "not_paid":
+                        amount = payment.get("amount", 0) or 0
+                        totale_da_incassare += amount
+                        fatture_non_pagate.append({
+                            "number": d.get("number"),
+                            "client": client_name,
+                            "amount": amount,
+                            "due_date": str(payment.get("due_date") or ""),
+                            "document_type": "proforma",
+                        })
+
+            totale_costi = totale_pagato_fornitori = totale_da_pagare = 0
+            scadenze_fornitori = []
             costi_meta = {"truncated": False}
             if not client_filter:
                 ricevute_docs, costi_meta = fetch_all_pages(
                     received_api.list_received_documents,
                     company_id=COMPANY_ID, type="expense", q=q, fieldset="detailed"
                 )
-                totale_costi = sum(
-                    d.to_dict().get('amount_gross') or d.to_dict().get('amount_net') or 0
-                    for d in ricevute_docs
-                )
+                for doc in ricevute_docs:
+                    d = doc.to_dict()
+                    gross = d.get('amount_gross') or d.get('amount_net') or 0
+                    totale_costi += gross
+                    payments = d.get("payments_list") or []
+                    if not payments:
+                        # Older/simple received documents can have no schedule.
+                        # With no evidence of a registered payment, expose the
+                        # full gross as outstanding instead of hiding the debt.
+                        totale_da_pagare += gross
+                        scadenze_fornitori.append({
+                            "document_id": d.get("id"),
+                            "supplier": (d.get("entity") or {}).get("name", ""),
+                            "amount": gross,
+                            "due_date": str(d.get("next_due_date") or ""),
+                        })
+                        continue
+                    for payment in payments:
+                        amount = payment.get("amount", 0) or 0
+                        status = _normalize_status(payment.get("status"))
+                        if status == "paid":
+                            totale_pagato_fornitori += amount
+                        elif status == "not_paid":
+                            totale_da_pagare += amount
+                            scadenze_fornitori.append({
+                                "document_id": d.get("id"),
+                                "supplier": (d.get("entity") or {}).get("name", ""),
+                                "amount": amount,
+                                "due_date": str(payment.get("due_date") or ""),
+                            })
 
             fatture_non_pagate.sort(key=lambda x: x.get('due_date', ''))
+            scadenze_fornitori.sort(key=lambda x: x.get('due_date', ''))
+            utile_impresa = fatturato_netto - totale_costi
+            indice_redditivita = (
+                round((utile_impresa / fatturato_netto) * 100, 2)
+                if fatturato_netto and not client_filter else
+                (0.0 if not client_filter else "N/A")
+            )
             result = {
                 "anno": year,
                 "filtro_cliente": client_filter or None,
@@ -2043,14 +2701,25 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "note_credito": round(totale_ndc, 2),
                 "fatturato_netto": round(fatturato_netto, 2),
                 "incassato": round(totale_incassato, 2),
-                "da_incassare": round(fatturato_netto - totale_incassato, 2),
+                # Receivables come from open installments. They are not a
+                # balancing plug against net revenue: credit notes and
+                # payments are separate accounting events.
+                "da_incassare": round(totale_da_incassare, 2),
+                "crediti_verso_clienti": round(totale_da_incassare, 2),
                 "costi_totali": round(totale_costi, 2) if not client_filter else "N/A (filtro cliente attivo)",
-                "margine_lordo": round(fatturato_netto - totale_costi, 2) if not client_filter else "N/A",
-                "prossime_scadenze": fatture_non_pagate[:10]
+                "pagato_fornitori": round(totale_pagato_fornitori, 2) if not client_filter else "N/A (filtro cliente attivo)",
+                "da_pagare": round(totale_da_pagare, 2) if not client_filter else "N/A (filtro cliente attivo)",
+                "debiti_verso_fornitori": round(totale_da_pagare, 2) if not client_filter else "N/A (filtro cliente attivo)",
+                "utile_impresa": round(utile_impresa, 2) if not client_filter else "N/A",
+                "indice_redditivita_percentuale": indice_redditivita,
+                "margine_lordo": round(utile_impresa, 2) if not client_filter else "N/A",
+                "prossime_scadenze": fatture_non_pagate[:10],
+                "prossime_scadenze_fornitori": scadenze_fornitori[:10] if not client_filter else [],
             }
             # If any underlying list hit the pagination cap these totals understate
             # reality — flag it loudly rather than letting the summary look complete.
-            if emesse_meta["truncated"] or ndc_meta["truncated"] or costi_meta["truncated"]:
+            if (emesse_meta["truncated"] or ndc_meta["truncated"]
+                    or proforma_meta["truncated"] or costi_meta["truncated"]):
                 result["truncated"] = True
                 result["warning"] = (
                     f"Risultato parziale: superato il limite di {MAX_LIST_PAGES} pagine "
@@ -2293,6 +2962,334 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "message": f"Spostato/i {len(changed)} pagamento/i sul conto {to_account_id}.",
             }, indent=2, ensure_ascii=False))]
 
+        elif name == "edit_payment":
+            document_id = arguments["document_id"]
+            payment_id = arguments.get("payment_id")
+            paid_date = arguments.get("paid_date")
+            payment_account_id = arguments.get("payment_account_id")
+            status = arguments.get("status")
+            document_type = arguments.get("document_type", "received")
+            preview = bool(arguments.get("preview", False))
+
+            if document_type not in ("issued", "received"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": "document_type deve essere 'issued' o 'received'"
+                }, ensure_ascii=False))]
+            if payment_id is None:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": "payment_id è obbligatorio.",
+                }, ensure_ascii=False))]
+            if paid_date is None and payment_account_id is None and status is None:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "Specifica almeno uno tra paid_date, payment_account_id e status.",
+                }, ensure_ascii=False))]
+            if status not in (None, "paid", "not_paid", "reversed"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "status deve essere paid, not_paid o reversed.",
+                }, ensure_ascii=False))]
+            if status == "reversed" and document_type != "issued":
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "Lo stato reversed è ammesso solo con document_type=issued.",
+                }, ensure_ascii=False))]
+            if status in ("not_paid", "reversed") and (
+                paid_date is not None or payment_account_id is not None
+            ):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"Lo stato {status} non accetta paid_date o payment_account_id.",
+                }, ensure_ascii=False))]
+            if paid_date is not None:
+                try:
+                    datetime.strptime(paid_date, "%Y-%m-%d")
+                except (TypeError, ValueError):
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"paid_date deve essere in formato YYYY-MM-DD (ricevuto: {paid_date})",
+                    }, ensure_ascii=False))]
+
+            if payment_account_id is not None:
+                accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+                valid_ids = [a.get("id") for a in accounts]
+                if payment_account_id not in valid_ids:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"payment_account_id {payment_account_id} non esiste. "
+                                 f"Conti disponibili: "
+                                 + str([{"id": a.get("id"), "name": a.get("name")}
+                                        for a in accounts])
+                                 + ". Usa list_payment_accounts.",
+                    }, ensure_ascii=False))]
+
+            if document_type == "received":
+                resp = received_api.get_received_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            else:
+                resp = issued_api.get_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            orig_payments = resp.data.to_dict().get("payments_list") or []
+            new_list, changed, edit_error = _edit_registered_payment(
+                orig_payments, payment_id=payment_id, paid_date=paid_date,
+                payment_account_id=payment_account_id, status=status,
+            )
+            if edit_error:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "document_id": document_id,
+                    "document_type": document_type, "changed_count": 0,
+                    "error": edit_error,
+                }, ensure_ascii=False))]
+            if not changed:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "document_id": document_id,
+                    "document_type": document_type, "changed_count": 0,
+                    "error": f"Nessuna modifica applicabile al pagamento {payment_id}. "
+                             "Verifica che sia già pagato e che i nuovi valori siano diversi.",
+                }, ensure_ascii=False))]
+
+            result = {
+                "success": True, "preview": preview, "document_id": document_id,
+                "document_type": document_type,
+                "changed_count": len(changed), "changed": changed,
+            }
+            if status == "reversed":
+                result["note"] = (
+                    "Lo stato reversed riguarda solo la rata: non crea né sostituisce "
+                    "una nota di credito, che va emessa separatamente."
+                )
+            if preview:
+                result["message"] = (
+                    f"Anteprima: {len(changed)} pagamento/i verrebbe/ro modificato/i. "
+                    "Nessuna modifica effettuata."
+                )
+                return [TextContent(type="text", text=json.dumps(
+                    result, indent=2, ensure_ascii=False
+                ))]
+
+            body = {"data": {"payments_list": new_list}}
+            if document_type == "received":
+                received_api.modify_received_document(
+                    company_id=COMPANY_ID, document_id=document_id,
+                    modify_received_document_request=body,
+                )
+            else:
+                issued_api.modify_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id,
+                    modify_issued_document_request=body,
+                )
+            result["message"] = f"Modificato/i {len(changed)} pagamento/i."
+            return [TextContent(type="text", text=json.dumps(
+                result, indent=2, ensure_ascii=False
+            ))]
+
+        elif name == "delete_payment":
+            document_id = arguments["document_id"]
+            payment_id = arguments.get("payment_id")
+            document_type = arguments.get("document_type", "received")
+            preview = bool(arguments.get("preview", False))
+
+            if document_type not in ("issued", "received"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "document_type deve essere 'issued' o 'received'",
+                }, ensure_ascii=False))]
+            if payment_id is None:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": "payment_id è obbligatorio.",
+                }, ensure_ascii=False))]
+
+            if document_type == "received":
+                resp = received_api.get_received_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            else:
+                resp = issued_api.get_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            orig_payments = resp.data.to_dict().get("payments_list") or []
+            new_list, deleted = _delete_payment(
+                orig_payments, payment_id=payment_id
+            )
+            if deleted is None:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "document_id": document_id,
+                    "document_type": document_type,
+                    "error": f"Pagamento {payment_id} non trovato. Nessuna modifica effettuata.",
+                }, ensure_ascii=False))]
+
+            result = {
+                "success": True, "preview": preview, "document_id": document_id,
+                "document_type": document_type, "deleted": deleted,
+                "remaining_payment_count": len(new_list),
+            }
+            if preview:
+                result["message"] = (
+                    f"Anteprima: il pagamento {payment_id} verrebbe eliminato. "
+                    "Nessuna modifica effettuata."
+                )
+                return [TextContent(type="text", text=json.dumps(
+                    result, indent=2, ensure_ascii=False
+                ))]
+
+            body = {"data": {"payments_list": new_list}}
+            if document_type == "received":
+                received_api.modify_received_document(
+                    company_id=COMPANY_ID, document_id=document_id,
+                    modify_received_document_request=body,
+                )
+            else:
+                issued_api.modify_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id,
+                    modify_issued_document_request=body,
+                )
+            result["message"] = f"Pagamento {payment_id} eliminato."
+            return [TextContent(type="text", text=json.dumps(
+                result, indent=2, ensure_ascii=False
+            ))]
+
+        elif name == "replace_payments":
+            document_id = arguments["document_id"]
+            payment_id = arguments.get("payment_id")
+            replacements = arguments.get("replacements")
+            document_type = arguments.get("document_type", "received")
+            preview = bool(arguments.get("preview", False))
+
+            if document_type not in ("issued", "received"):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "document_type deve essere 'issued' o 'received'",
+                }, ensure_ascii=False))]
+            if payment_id is None:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False, "error": "payment_id è obbligatorio.",
+                }, ensure_ascii=False))]
+            if not isinstance(replacements, list) or not replacements:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "replacements deve contenere almeno una nuova rata.",
+                }, ensure_ascii=False))]
+
+            allowed_keys = {"amount", "payment_account_id", "paid_date", "due_date"}
+            replacement_total = Decimal("0")
+            account_ids = set()
+            for index, replacement in enumerate(replacements, 1):
+                if not isinstance(replacement, dict):
+                    error = f"Replacement {index}: deve essere un oggetto."
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False, "error": error,
+                    }, ensure_ascii=False))]
+                unknown = set(replacement) - allowed_keys
+                missing = {"amount", "payment_account_id", "paid_date"} - set(replacement)
+                if unknown or missing:
+                    detail = (
+                        f"campi mancanti {sorted(missing)}" if missing
+                        else f"campi non supportati {sorted(unknown)}"
+                    )
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False, "error": f"Replacement {index}: {detail}.",
+                    }, ensure_ascii=False))]
+                try:
+                    amount_decimal = Decimal(str(replacement["amount"]))
+                except (InvalidOperation, TypeError, ValueError):
+                    amount_decimal = Decimal("0")
+                if amount_decimal <= 0:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"Replacement {index}: amount deve essere positivo.",
+                    }, ensure_ascii=False))]
+                for date_key in ("paid_date", "due_date"):
+                    if date_key not in replacement:
+                        continue
+                    try:
+                        datetime.strptime(replacement[date_key], "%Y-%m-%d")
+                    except (TypeError, ValueError):
+                        return [TextContent(type="text", text=json.dumps({
+                            "success": False,
+                            "error": f"Replacement {index}: {date_key} deve essere YYYY-MM-DD.",
+                        }, ensure_ascii=False))]
+                account_id = replacement["payment_account_id"]
+                if not isinstance(account_id, int) or isinstance(account_id, bool):
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"Replacement {index}: payment_account_id deve essere intero.",
+                    }, ensure_ascii=False))]
+                replacement_total += amount_decimal
+                account_ids.add(account_id)
+
+            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            valid_ids = {a.get("id") for a in accounts}
+            unknown_accounts = sorted(account_ids - valid_ids)
+            if unknown_accounts:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"payment_account_id inesistenti: {unknown_accounts}. "
+                             "Usa list_payment_accounts.",
+                }, ensure_ascii=False))]
+
+            if document_type == "received":
+                resp = received_api.get_received_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            else:
+                resp = issued_api.get_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                )
+            orig_payments = resp.data.to_dict().get("payments_list") or []
+            new_list, original = _replace_payment(
+                orig_payments, payment_id=payment_id, replacements=replacements
+            )
+            if original is None:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"Pagamento {payment_id} non trovato. Nessuna modifica effettuata.",
+                }, ensure_ascii=False))]
+
+            original_amount = Decimal(str(original.get("amount", 0)))
+            if replacement_total.quantize(Decimal("0.01")) != original_amount.quantize(Decimal("0.01")):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"La somma delle nuove rate ({replacement_total:.2f}) deve "
+                             f"coincidere con l'importo originale ({original_amount:.2f}).",
+                }, ensure_ascii=False))]
+
+            result = {
+                "success": True, "preview": preview, "document_id": document_id,
+                "document_type": document_type, "payment_id": payment_id,
+                "replaced_amount": float(original_amount),
+                "replacement_count": len(replacements),
+                "replacements": replacements,
+            }
+            if preview:
+                result["message"] = (
+                    f"Anteprima: il pagamento {payment_id} verrebbe sostituito con "
+                    f"{len(replacements)} rate in una sola richiesta. Nessuna modifica effettuata."
+                )
+                return [TextContent(type="text", text=json.dumps(
+                    result, indent=2, ensure_ascii=False
+                ))]
+
+            body = {"data": {"payments_list": new_list}}
+            if document_type == "received":
+                received_api.modify_received_document(
+                    company_id=COMPANY_ID, document_id=document_id,
+                    modify_received_document_request=body,
+                )
+            else:
+                issued_api.modify_issued_document(
+                    company_id=COMPANY_ID, document_id=document_id,
+                    modify_issued_document_request=body,
+                )
+            result["message"] = (
+                f"Pagamento {payment_id} sostituito con {len(replacements)} rate "
+                "in una sola modifica del documento."
+            )
+            return [TextContent(type="text", text=json.dumps(
+                result, indent=2, ensure_ascii=False
+            ))]
+
         elif name == "get_received_document":
             doc_id = arguments["document_id"]
             response = received_api.get_received_document(
@@ -2356,6 +3353,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             date_str = arguments.get("date", datetime.now().strftime("%Y-%m-%d"))
             amount_net = arguments["amount_net"]
             amount_vat = arguments.get("amount_vat", 0)
+            amount_gross = round(amount_net + amount_vat, 2)
 
             entity = {"name": arguments["supplier_name"]}
             if arguments.get("supplier_vat_number"):
@@ -2367,7 +3365,16 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "date": date_str,
                 "amount_net": amount_net,
                 "amount_vat": amount_vat,
-                "amount_gross": amount_net + amount_vat,
+                "amount_gross": amount_gross,
+                # FIC validates payments_sum against amount_gross even while
+                # creating an unpaid received document. Keep registration of
+                # the real payment separate: register_payment will later turn
+                # this installment into PAID and attach its account/date.
+                "payments_list": [{
+                    "amount": amount_gross,
+                    "due_date": date_str,
+                    "status": "not_paid",
+                }],
             }
             if arguments.get("category"):
                 body_data["category"] = arguments["category"]
@@ -2375,6 +3382,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 body_data["description"] = arguments["description"]
             if cost_center:
                 body_data["rc_center"] = cost_center
+            if arguments.get("attachment_token"):
+                body_data["attachment_token"] = arguments["attachment_token"]
 
             response = received_api.create_received_document(
                 company_id=COMPANY_ID,
@@ -2387,7 +3396,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "type": d.get("type"),
                 "supplier": d.get("entity", {}).get("name") if d.get("entity") else arguments["supplier_name"],
                 "date": str(d.get("date", "")),
-                "amount_gross": d.get("amount_gross") or (amount_net + amount_vat),
+                "amount_gross": (
+                    d.get("amount_gross")
+                    if d.get("amount_gross") is not None
+                    else amount_gross
+                ),
                 "message": f"Documento ricevuto creato (ID {d.get('id')}).",
             }
             if cost_center:
@@ -2537,6 +3550,112 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "message": f"Documento ricevuto {document_id} eliminato."
             }, ensure_ascii=False))]
 
+        elif name == "upload_received_document_attachment":
+            document_id = arguments.get("document_id")
+            file_path = Path(arguments["file_path"]).expanduser()
+            filename = arguments.get("filename") or file_path.name
+            allowed_extensions = {
+                ".png", ".jpg", ".gif", ".pdf", ".zip",
+                ".xls", ".xlsx", ".doc", ".docx",
+            }
+            if not file_path.is_absolute():
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "file_path deve essere un percorso assoluto."
+                }, ensure_ascii=False))]
+            if not file_path.is_file():
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"File non trovato o non regolare: {file_path}"
+                }, ensure_ascii=False))]
+            if Path(filename).suffix.lower() not in allowed_extensions:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "Formato allegato non supportato. Formati ammessi: "
+                             + ", ".join(sorted(allowed_extensions))
+                }, ensure_ascii=False))]
+
+            try:
+                original = None
+                if document_id is not None:
+                    original_response = received_api.get_received_document(
+                        company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    )
+                    original = original_response.data.to_dict()
+                upload_response = received_api.upload_received_document_attachment(
+                    company_id=COMPANY_ID,
+                    filename=filename,
+                    attachment=(filename, file_path.read_bytes()),
+                )
+                token = (
+                    upload_response.data.attachment_token
+                    if upload_response.data is not None else None
+                )
+                if not token:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": "FattureInCloud non ha restituito il token dell'allegato."
+                    }, ensure_ascii=False))]
+
+                if original is not None:
+                    # FIC's upload endpoint only stages the file. Association requires a
+                    # document update with the returned token. The modify endpoint replaces
+                    # the resource, so preserve all writable fields from the detailed document.
+                    readonly_fields = {
+                        "id", "amount_gross", "e_invoice", "next_due_date",
+                        "attachment_url", "attachment_preview_url", "locked",
+                        "created_at", "updated_at", "ei_reception_date",
+                        "is_from_pending_expenses",
+                    }
+                    data = {
+                        key: value for key, value in original.items()
+                        if key not in readonly_fields and value is not None
+                    }
+                    data["attachment_token"] = token
+                    received_api.modify_received_document(
+                        company_id=COMPANY_ID,
+                        document_id=document_id,
+                        modify_received_document_request={"data": data},
+                    )
+            except (OSError, ApiException) as exc:
+                status = getattr(exc, "status", None)
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"Impossibile caricare l'allegato sul documento {document_id}"
+                             + (f": HTTP {status}" if status else f": {exc}")
+                }, ensure_ascii=False))]
+
+            return [TextContent(type="text", text=json.dumps({
+                "success": True,
+                "document_id": document_id,
+                "filename": filename,
+                "attachment_token": token,
+                "associated": document_id is not None,
+                "message": (
+                    f"Allegato '{filename}' caricato sul documento ricevuto {document_id}."
+                    if document_id is not None else
+                    "File caricato. Usa attachment_token in create_received_document."
+                )
+            }, ensure_ascii=False))]
+
+        elif name == "delete_received_document_attachment":
+            document_id = arguments["document_id"]
+            try:
+                received_api.delete_received_document_attachment(
+                    company_id=COMPANY_ID, document_id=document_id
+                )
+            except ApiException as exc:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": f"Impossibile rimuovere l'allegato dal documento {document_id}: "
+                             f"{exc.status or ''} (documento o allegato non trovato)."
+                }, ensure_ascii=False))]
+            return [TextContent(type="text", text=json.dumps({
+                "success": True,
+                "document_id": document_id,
+                "message": f"Allegato rimosso dal documento ricevuto {document_id}."
+            }, ensure_ascii=False))]
+
         elif name == "list_f24":
             year = arguments.get("year")
             month = arguments.get("month")
@@ -2563,6 +3682,110 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "f24": rows,
             }
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "get_f24":
+            document_id = arguments["document_id"]
+            resp = taxes_api.get_f24(company_id=COMPANY_ID, document_id=document_id)
+            return [TextContent(type="text", text=json.dumps(
+                _normalize_f24(resp.data.to_dict()), indent=2, ensure_ascii=False))]
+
+        elif name == "create_f24":
+            due_date = arguments["due_date"]
+            amount = arguments["amount"]
+            status = arguments.get("status", "not_paid")
+            account_id = arguments.get("payment_account_id")
+            error = _validate_f24_data(
+                due_date=due_date, amount=amount, status=status,
+                payment_account_id=account_id,
+            )
+            if error:
+                return [TextContent(type="text", text=json.dumps(
+                    {"success": False, "error": error}, ensure_ascii=False))]
+            if account_id is not None:
+                accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+                if account_id not in [a.get("id") for a in accounts]:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"payment_account_id {account_id} non esiste. Usa list_payment_accounts."
+                    }, ensure_ascii=False))]
+            data = {
+                "due_date": due_date,
+                "amount": round(float(Decimal(str(amount))), 2),
+                "status": status,
+            }
+            if account_id is not None:
+                data["payment_account"] = {"id": account_id}
+            for field in ("description", "attachment_token"):
+                if arguments.get(field) is not None:
+                    data[field] = arguments[field]
+            resp = taxes_api.create_f24(
+                company_id=COMPANY_ID, create_f24_request={"data": data}
+            )
+            f24 = _normalize_f24(resp.data.to_dict())
+            return [TextContent(type="text", text=json.dumps({
+                "success": True, "f24": f24,
+                "message": f"F24 creato (ID {f24['id']}).",
+            }, indent=2, ensure_ascii=False))]
+
+        elif name == "modify_f24":
+            document_id = arguments["document_id"]
+            current_resp = taxes_api.get_f24(
+                company_id=COMPANY_ID, document_id=document_id
+            )
+            current = current_resp.data.to_dict()
+            due_date = arguments.get("due_date", str(current.get("due_date", ""))[:10])
+            amount = arguments.get("amount", current.get("amount"))
+            status = arguments.get(
+                "status", _normalize_status(current.get("status")) or "not_paid"
+            )
+            current_account = current.get("payment_account") or {}
+            account_id = arguments.get("payment_account_id", current_account.get("id"))
+            error = _validate_f24_data(
+                due_date=due_date, amount=amount, status=status,
+                payment_account_id=account_id,
+            )
+            if error:
+                return [TextContent(type="text", text=json.dumps(
+                    {"success": False, "error": error}, ensure_ascii=False))]
+            if account_id is not None and (
+                arguments.get("payment_account_id") is not None
+                or arguments.get("status") == "paid"
+            ):
+                accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+                if account_id not in [a.get("id") for a in accounts]:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"payment_account_id {account_id} non esiste. Usa list_payment_accounts."
+                    }, ensure_ascii=False))]
+            data = {
+                "due_date": due_date,
+                "amount": round(float(Decimal(str(amount))), 2),
+                "status": status,
+            }
+            description = arguments.get("description", current.get("description"))
+            if description is not None:
+                data["description"] = description
+            if account_id is not None:
+                data["payment_account"] = {"id": account_id}
+            if arguments.get("attachment_token") is not None:
+                data["attachment_token"] = arguments["attachment_token"]
+            resp = taxes_api.modify_f24(
+                company_id=COMPANY_ID, document_id=document_id,
+                modify_f24_request={"data": data},
+            )
+            f24 = _normalize_f24(resp.data.to_dict())
+            return [TextContent(type="text", text=json.dumps({
+                "success": True, "f24": f24,
+                "message": f"F24 {document_id} aggiornato.",
+            }, indent=2, ensure_ascii=False))]
+
+        elif name == "delete_f24":
+            document_id = arguments["document_id"]
+            taxes_api.delete_f24(company_id=COMPANY_ID, document_id=document_id)
+            return [TextContent(type="text", text=json.dumps({
+                "success": True, "document_id": document_id,
+                "message": f"F24 {document_id} eliminato.",
+            }, ensure_ascii=False))]
 
         elif name == "list_receipts":
             year = arguments.get("year")
