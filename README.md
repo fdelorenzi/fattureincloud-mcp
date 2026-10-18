@@ -67,7 +67,24 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 
 ## Installation
 
-### Option 1 — Claude Desktop (MCPB bundle, recommended)
+### Option 0 — Local install with uv (macOS and Windows, no system Python)
+
+Recommended for this fork and for anyone who needs the tools added after v2.0.0
+(self-invoices, Prima Nota, payment editing). uv downloads its own Python 3.12
+and installs the exact versions from `uv.lock`. On Windows a single script does
+the whole setup:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
+```
+
+Step-by-step guide for both platforms, token scopes, updating, revoking access
+and troubleshooting: [`docs/INSTALL_LOCAL.md`](docs/INSTALL_LOCAL.md).
+
+> The MCPB bundle (Option 1) and the PyPI package (Option 2) are published
+> upstream and may not include the tools of this fork.
+
+### Option 1 — Claude Desktop (MCPB bundle, upstream)
 
 1. Download the latest `fattureincloud.mcpb` from the [GitHub Releases page](https://github.com/aringad/fattureincloud-mcp/releases/latest).
 2. Drag the `.mcpb` file onto Claude Desktop, or use **Settings → Extensions → Install from file**.
@@ -113,7 +130,7 @@ Restart your MCP client after editing the config.
 | `FIC_CACHE_DIR` | no | Override cache directory (default `~/.fattureincloud-mcp/cache`) |
 | `FIC_CACHE_DISABLED` | no | Set to `1` to disable the local cache |
 
-**How to get the FattureInCloud credentials:** log into [FattureInCloud](https://secure.fattureincloud.it/), go to *Settings → API and Integrations*, create a **Manual Token** with the permissions you need. The `COMPANY_ID` is in the URL after `/c/` once you select a company.
+**How to get the FattureInCloud credentials:** log into [FattureInCloud](https://secure.fattureincloud.it/), go to *Impostazioni → Applicazioni collegate → Collega una nuova applicazione*, enter your app's Client ID, select the company and the permissions (start read-only), and copy the access token. See the [official guide](https://developers.fattureincloud.it/docs/authentication/manual-authentication/). The `COMPANY_ID` is in the URL after `/c/` once you select a company.
 
 ## Usage examples
 
@@ -177,7 +194,10 @@ The label must already exist; centers are managed from FattureInCloud's web UI (
 
 ## Known issues
 
-- **Invoice duplication may fail for some clients.** A specific client configuration triggers a failure path that hasn't been reproduced yet. Workaround: duplicate manually from the FattureInCloud web panel. Tracked in [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) — please report a reproducible case via [GitHub issues](https://github.com/aringad/fattureincloud-mcp/issues).
+Read [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) before using write tools on
+real data. It lists the money-path issues (payments on passive credit notes,
+documents waiting in "Da registrare", `create_invoice` VAT on creation), the
+FIC API limits, and the safe workaround for each.
 
 ## Contributing
 
