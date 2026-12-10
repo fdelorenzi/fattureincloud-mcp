@@ -293,7 +293,9 @@ def test_issued_paid_payment_can_change_status_and_clears_settlement_fields(
     server = server_module
     issued_doc = {
         "id": 4343,
-        "type": "invoice",
+        "type": "self_supplier_invoice",
+        "number": 69,
+        "numeration": "/AF",
         "payments_list": [{
             "id": 9101,
             "amount": 222.22,
@@ -331,7 +333,10 @@ def test_issued_paid_payment_can_change_status_and_clears_settlement_fields(
         "cleared_paid_date": "2099-04-02",
         "cleared_payment_account_id": 7101,
     }]
-    line = captured["modify_issued_document_request"]["data"]["payments_list"][0]
+    sent = captured["modify_issued_document_request"]["data"]
+    # FIC 422s an issued-document modify without the current number.
+    assert (sent["number"], sent["numeration"]) == (69, "/AF")
+    line = sent["payments_list"][0]
     assert line["status"] == target_status
     assert "paid_date" not in line
     assert "payment_account" not in line

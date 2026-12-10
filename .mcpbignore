@@ -4,6 +4,7 @@
 
 # Python virtualenvs
 .venv/
+.testenv/
 venv/
 env/
 
@@ -42,11 +43,21 @@ docs/
 .python-version
 .mcpbignore
 AUDIT_REPORT.md
-pyproject.toml
+# pyproject.toml + uv.lock ship: the uv runtime installs from them.
 requirements.txt
+lib/
+uv.toml
 icon-original.png
 
 # server.json is metadata for the MCP Registry (modelcontextprotocol.io),
 # unrelated to the Claude Desktop MCPB bundle. Keep it tracked in git but
 # don't ship it inside the bundle.
 server.json
+
+# Remote (container) deployment only
+Dockerfile
+.dockerignore
+railway.json
+run.sh
+*.zip
+# http_server.py and auth.py stay: pyproject's py-modules lists them and uv builds the project.

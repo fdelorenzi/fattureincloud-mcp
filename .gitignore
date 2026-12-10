@@ -8,6 +8,10 @@ venv/
 env/
 .venv/
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # IDE
 .vscode/

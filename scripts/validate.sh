@@ -19,14 +19,13 @@ warn() { echo "WARN: $*" >&2; }
 err()  { echo "FAIL: $*" >&2; fail=1; }
 
 # 1. manifest.json passes mcpb schema validation
+MCPB=(mcpb); command -v mcpb >/dev/null 2>&1 || MCPB=(npx -y @anthropic-ai/mcpb@2.1.2)
 if [[ ! -f "$MANIFEST" ]]; then
   err "$MANIFEST not found"
-elif command -v mcpb >/dev/null 2>&1; then
-  mcpb validate "$MANIFEST" >/dev/null 2>&1 \
-    && echo "manifest.json: schema validation OK" \
-    || err "mcpb validate $MANIFEST failed (run 'mcpb validate $MANIFEST' for details)"
 else
-  warn "mcpb CLI missing; skipping manifest validation"
+  "${MCPB[@]}" validate "$MANIFEST" >/dev/null 2>&1 \
+    && echo "manifest.json: schema validation OK" \
+    || err "mcpb validate $MANIFEST failed (run '${MCPB[*]} validate $MANIFEST' for details)"
 fi
 
 # 1b. Bundle exists with reasonable size

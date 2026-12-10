@@ -29,6 +29,22 @@ def server_module(tmp_path, monkeypatch):
     return importlib.import_module("server")
 
 
+def _pre_create(payload, status=200):
+    """Raw pre-create response, as returned by the SDK's *_without_preload_content."""
+    raw = MagicMock()
+    raw.status = status
+    raw.data = json.dumps({"data": payload}).encode()
+    return raw
+
+
+@pytest.fixture(autouse=True)
+def _no_named_series(server_module):
+    """By default FIC reports no numbering series, so creation is not blocked."""
+    with patch.object(server_module.issued_api, "get_issued_document_pre_create_info_without_preload_content",
+                      return_value=_pre_create({"numerations": {}})):
+        yield
+
+
 def _list_response(items, *, last_page=1, total=None):
     """A single page of a FIC list response.
 
@@ -354,3 +370,274 @@ def test_list_received_documents_forwards_self_invoice_type(server_module):
     with patch.object(server.received_api, "list_received_documents", return_value=_list_response([])) as m:
         asyncio.run(server.call_tool("list_received_documents", {"year": 2026, "type": "self_invoice"}))
     assert m.call_args.kwargs["type"] == "self_invoice"
+
+
+# ---------------------------------------------------------------------------
+# Self-supplier invoice against the supplier registry
+# ---------------------------------------------------------------------------
+
+_SUPPLIER_ARGS = {
+    "items": [{"name": "Servizi esteri", "qty": 1, "net_price": 100, "vat_rate": 22}],
+    "e_invoice_type": "TD17",
+    "related_documents": [{"id_documento": "INV-9", "date": "2026-02-15"}],
+}
+
+
+def test_create_self_supplier_invoice_accepts_supplier_id(server_module):
+    """Foreign suppliers live in the supplier registry, not among clients: the
+    entity is built from suppliers_api and carries the supplier's id and fiscal
+    data; the client registry is never touched."""
+    server = server_module
+    captured = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return _obj_response({"id": 101, "number": 9, "type": "self_supplier_invoice", "date": "2026-05-31"})
+
+    supplier = _obj_response({
+        "id": 77, "name": "Foreign Ltd", "type": "company", "vat_number": "GB123456789",
+        "tax_code": "", "address_street": "1 High St", "address_city": "London",
+        "address_postal_code": "EC1", "country": "Regno Unito", "country_iso": "GB",
+    })
+
+    with patch.object(server.suppliers_api, "get_supplier", return_value=supplier) as get_sup, \
+         patch.object(server.clients_api, "get_client") as get_client, \
+         patch.object(server.issued_api, "create_issued_document", side_effect=_capture):
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice",
+                                           {"supplier_id": 77, **_SUPPLIER_ARGS}))
+
+    result = json.loads(out[0].text)
+    assert result["success"] is True, result
+    assert result["client"] == "Foreign Ltd"
+    get_sup.assert_called_once_with(company_id=100, supplier_id=77)
+    get_client.assert_not_called()
+    entity = captured["create_issued_document_request"]["data"]["entity"]
+    assert entity["id"] == 77
+    assert entity["name"] == "Foreign Ltd"
+    assert entity["vat_number"] == "GB123456789"
+    assert entity["country"] == "Regno Unito"
+    assert entity["country_iso"] == "GB"
+    assert entity["type"] == "company"
+    assert "ei_code" not in entity  # suppliers have no SDI code; never fabricate one
+
+
+@pytest.mark.parametrize("args, fragment", [
+    ({}, "supplier_id"),
+    ({"client_id": 5, "supplier_id": 77}, "non entrambi"),
+])
+def test_create_self_supplier_invoice_needs_exactly_one_counterparty(server_module, args, fragment):
+    server = server_module
+    with patch.object(server.issued_api, "create_issued_document") as create:
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {**args, **_SUPPLIER_ARGS}))
+    result = json.loads(out[0].text)
+    assert result["success"] is False
+    assert fragment in result["error"]
+    create.assert_not_called()
+
+
+def test_create_self_supplier_invoice_unknown_supplier(server_module):
+    server = server_module
+    from fattureincloud_python_sdk.exceptions import ApiException
+    with patch.object(server.suppliers_api, "get_supplier", side_effect=ApiException(status=404)), \
+         patch.object(server.issued_api, "create_issued_document") as create:
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice",
+                                           {"supplier_id": 404, **_SUPPLIER_ARGS}))
+    result = json.loads(out[0].text)
+    assert result["success"] is False
+    assert "404" in result["error"]
+    create.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Numbering series (numeration) and number
+# ---------------------------------------------------------------------------
+
+def _capture_create(captured):
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return _obj_response({"id": 102, "number": 69, "type": "self_supplier_invoice", "date": "2026-05-31"})
+    return _capture
+
+
+def _supplier():
+    return _obj_response({"id": 77, "name": "Foreign Ltd", "type": "company", "vat_number": "GB1",
+                          "country": "Regno Unito", "country_iso": "GB"})
+
+
+def test_create_self_supplier_invoice_forwards_numeration_and_number(server_module):
+    server = server_module
+    captured = {}
+    with patch.object(server.suppliers_api, "get_supplier", return_value=_supplier()), \
+         patch.object(server.issued_api, "create_issued_document", side_effect=_capture_create(captured)):
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "supplier_id": 77, "numeration": "/AF", "number": 69, "date": "2026-05-31", **_SUPPLIER_ARGS}))
+    assert json.loads(out[0].text)["success"] is True
+    body = captured["create_issued_document_request"]["data"]
+    assert body["numeration"] == "/AF"
+    assert body["number"] == 69
+
+
+def test_create_self_supplier_invoice_refuses_ambiguous_series(server_module):
+    """Reported: FIC put the autofattura in the default series as n. 1 instead of
+    n. 69 of the series used so far. With named series in use for the year and no
+    numeration given, nothing is created and the series are listed."""
+    server = server_module
+    info = _pre_create({"numerations": {"2026": {"": 2, "/AF": 69}}, "dn_numerations": []})
+    with patch.object(server.issued_api, "get_issued_document_pre_create_info_without_preload_content",
+                      return_value=info) as pre, \
+         patch.object(server.suppliers_api, "get_supplier", return_value=_supplier()), \
+         patch.object(server.issued_api, "create_issued_document") as create:
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "supplier_id": 77, "date": "2026-05-31", **_SUPPLIER_ARGS}))
+    result = json.loads(out[0].text)
+    assert result["success"] is False
+    assert "numeration" in result["error"]
+    assert result["series"] == {"": 2, "/AF": 69}
+    pre.assert_called_once_with(company_id=100, type="self_supplier_invoice")
+    create.assert_not_called()
+
+
+def test_create_self_supplier_invoice_default_series_only_needs_no_choice(server_module):
+    server = server_module
+    captured = {}
+    info = _pre_create({"numerations": {"2026": {"": 5}}})
+    with patch.object(server.issued_api, "get_issued_document_pre_create_info_without_preload_content",
+                      return_value=info), \
+         patch.object(server.suppliers_api, "get_supplier", return_value=_supplier()), \
+         patch.object(server.issued_api, "create_issued_document", side_effect=_capture_create(captured)):
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "supplier_id": 77, "date": "2026-05-31", **_SUPPLIER_ARGS}))
+    assert json.loads(out[0].text)["success"] is True
+    assert "numeration" not in captured["create_issued_document_request"]["data"]
+
+
+def test_update_document_sets_number_and_numeration(server_module):
+    """A draft autofattura created in the wrong series can be renumbered."""
+    server = server_module
+    orig = {
+        "id": 500, "number": 1, "numeration": "", "type": "self_supplier_invoice", "date": "2026-05-31",
+        "entity": {"id": 77, "name": "Foreign Ltd"},
+        "items_list": [{"name": "Servizi", "qty": 1, "net_price": 100, "vat": {"id": 1, "value": 22}}],
+        "payments_list": [{"amount": 122, "due_date": "2026-06-30", "status": "not_paid",
+                           "payment_terms": {"days": 30, "type": "standard"}}],
+        "ei_status": "not_sent", "locked": False,
+    }
+    captured = {}
+
+    def _modify(**kwargs):
+        captured.update(kwargs)
+        return _obj_response({**orig, "number": 69, "numeration": "/AF"})
+
+    with patch.object(server.issued_api, "get_issued_document", return_value=_obj_response(orig)), \
+         patch.object(server.clients_api, "get_client") as get_client, \
+         patch.object(server.issued_api, "modify_issued_document", side_effect=_modify):
+        out = asyncio.run(server.call_tool("update_document", {
+            "document_id": 500, "number": 69, "numeration": "/AF"}))
+    result = json.loads(out[0].text)
+    assert result["success"] is True, result
+    assert result["number"] == 69
+    body = captured["modify_issued_document_request"]["data"]
+    # The counterparty is a supplier: its id must not be looked up among clients.
+    get_client.assert_not_called()
+    assert body["entity"] == orig["entity"]
+    assert body["number"] == 69
+    assert body["numeration"] == "/AF"
+
+
+def test_create_self_supplier_invoice_tolerates_fic_empty_lists(server_module):
+    """Reported: FIC answers dn_numerations: [] (and numerations: [] when empty),
+    which the SDK's pre-create model rejects with a ValidationError. The series
+    check reads the raw JSON, so creation goes ahead."""
+    server = server_module
+    captured = {}
+    info = _pre_create({"numerations": [], "dn_numerations": []})
+    with patch.object(server.issued_api, "get_issued_document_pre_create_info_without_preload_content",
+                      return_value=info), \
+         patch.object(server.suppliers_api, "get_supplier", return_value=_supplier()), \
+         patch.object(server.issued_api, "create_issued_document", side_effect=_capture_create(captured)):
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "supplier_id": 77, "date": "2026-10-01", **_SUPPLIER_ARGS}))
+    assert json.loads(out[0].text)["success"] is True
+    assert captured
+
+
+def test_create_self_supplier_invoice_series_lookup_http_error(server_module):
+    server = server_module
+    with patch.object(server.issued_api, "get_issued_document_pre_create_info_without_preload_content",
+                      return_value=_pre_create({}, status=403)), \
+         patch.object(server.issued_api, "create_issued_document") as create:
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "supplier_id": 77, "date": "2026-10-01", **_SUPPLIER_ARGS}))
+    result = json.loads(out[0].text)
+    assert result["success"] is False and "403" in result["error"]
+    create.assert_not_called()
+
+
+def _create_self(server, **extra):
+    captured = {}
+    with patch.object(server.suppliers_api, "get_supplier", return_value=_supplier()), \
+         patch.object(server.issued_api, "create_issued_document", side_effect=_capture_create(captured)):
+        out = asyncio.run(server.call_tool("create_self_supplier_invoice", {
+            "supplier_id": 77, "numeration": "/AF", "date": "2026-05-31", **_SUPPLIER_ARGS, **extra}))
+    assert json.loads(out[0].text)["success"] is True, out[0].text
+    return captured["create_issued_document_request"]["data"]
+
+
+def test_create_self_supplier_invoice_sets_reversed_installment_and_debt_vat(server_module):
+    body = _create_self(server_module, payment_status="reversed", debt_vat_detect=True)
+    assert body["payments_list"][0]["status"] == "reversed"
+    assert body["extra_data"] == {"debt_vat_detect": True}
+
+
+def test_create_self_supplier_invoice_leaves_status_and_debt_vat_unset_by_default(server_module):
+    body = _create_self(server_module)
+    assert body["payments_list"][0]["status"] == "not_paid"
+    assert "extra_data" not in body
+
+
+def test_create_self_supplier_invoice_installment_matches_fic_rounding(server_module):
+    """FIC sums VAT per rate; summing it line by line can be a cent off (0.30 vs 0.31)."""
+    items = [{"name": "A", "qty": 1, "net_price": 0.01, "vat_rate": 22},
+             {"name": "B", "qty": 1, "net_price": 0.24, "vat_rate": 22}]
+    body = _create_self(server_module, items=items)
+    assert body["payments_list"][0]["amount"] == 0.31
+
+
+def test_get_invoice_exposes_installment_id_and_debt_vat(server_module):
+    server = server_module
+    doc = {"id": 500, "number": 69, "type": "self_supplier_invoice", "date": "2026-05-31",
+           "entity": {"id": 77, "name": "Foreign Ltd"}, "items_list": [],
+           "payments_list": [{"id": 9001, "amount": 122, "due_date": "2026-06-30",
+                              "status": "not_paid"}],
+           "extra_data": {"debt_vat_detect": False}}
+    with patch.object(server.issued_api, "get_issued_document", return_value=_obj_response(doc)):
+        out = asyncio.run(server.call_tool("get_invoice", {"document_id": 500}))
+    result = json.loads(out[0].text)
+    assert result["payments"][0]["id"] == 9001
+    assert result["debt_vat_detect"] is False
+
+
+def test_update_document_sets_debt_vat_detect(server_module):
+    server = server_module
+    orig = {
+        "id": 500, "number": 69, "numeration": "/AF", "type": "self_supplier_invoice",
+        "date": "2026-05-31", "entity": {"id": 77, "name": "Foreign Ltd"},
+        "items_list": [{"name": "Servizi", "qty": 1, "net_price": 100, "vat": {"id": 1, "value": 22}}],
+        "payments_list": [{"id": 9001, "amount": 122, "due_date": "2026-06-30", "status": "reversed"}],
+        "extra_data": {"ts_communication": False},
+        "ei_status": "not_sent", "locked": False,
+    }
+    captured = {}
+
+    def _modify(**kwargs):
+        captured.update(kwargs)
+        return _obj_response(orig)
+
+    with patch.object(server.issued_api, "get_issued_document", return_value=_obj_response(orig)), \
+         patch.object(server.issued_api, "modify_issued_document", side_effect=_modify):
+        out = asyncio.run(server.call_tool("update_document", {
+            "document_id": 500, "debt_vat_detect": True}))
+    assert json.loads(out[0].text)["success"] is True, out[0].text
+    body = captured["modify_issued_document_request"]["data"]
+    assert body["extra_data"] == {"ts_communication": False, "debt_vat_detect": True}
+    assert body["payments_list"][0]["status"] == "reversed"

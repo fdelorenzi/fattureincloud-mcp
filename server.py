@@ -8,14 +8,20 @@ Author: Mediaform s.c.r.l. (https://media-form.it)
 License: MIT
 """
 
+import asyncio
 import calendar
+import contextvars
+import hashlib
 import json
 import os
+import re
+import sys
 from pathlib import Path
 import time
 import traceback
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 
 import fattureincloud_python_sdk as fic
@@ -35,6 +41,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent, ToolAnnotations
 
+import auth
 import cache
 
 
@@ -48,13 +55,48 @@ def _ann(read_only=False, destructive=False, idempotent=False, open_world=True):
         openWorldHint=open_world,
     )
 
+
+def _load_dotenv(path: Path) -> None:
+    """Load KEY=VALUE pairs from a .env file next to server.py, without
+    overriding variables already set. Lets `uv run` start the server on
+    Windows, where run.sh is not available."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.removeprefix("export ").strip()
+        os.environ.setdefault(key, value.strip().strip("'\""))
+
+
+_load_dotenv(Path(__file__).resolve().parent / ".env")
+
 ACCESS_TOKEN = os.getenv("FIC_ACCESS_TOKEN", "")
 COMPANY_ID = int(os.getenv("FIC_COMPANY_ID", "0"))
 SENDER_EMAIL = os.getenv("FIC_SENDER_EMAIL", "")
 
-configuration = fic.Configuration()
+# Show full tracebacks in tool errors (useful locally); the HTTP server turns this off.
+EXPOSE_TRACEBACKS = True
+# Set by the HTTP server: hides tools that touch the server's own filesystem.
+REMOTE_MODE = False
+LOCAL_FILESYSTEM_TOOLS = {"upload_received_document_attachment"}
+# (connect, read) seconds for every FIC call, so a stuck request cannot pin a worker.
+FIC_REQUEST_TIMEOUT = (10, 60)
+
+configuration = auth.RequestScopedConfiguration()
 configuration.access_token = ACCESS_TOKEN
 api_client = fic.ApiClient(configuration)
+
+_sdk_request = api_client.rest_client.request
+
+
+def _request_with_default_timeout(*args, _request_timeout=None, **kwargs):
+    return _sdk_request(*args, _request_timeout=_request_timeout or FIC_REQUEST_TIMEOUT, **kwargs)
+
+
+api_client.rest_client.request = _request_with_default_timeout
 
 issued_api = IssuedDocumentsApi(api_client)
 einvoice_api = IssuedEInvoicesApi(api_client)
@@ -78,11 +120,13 @@ def get_total_from_doc(d):
     return sum((i.get('qty', 0) * i.get('gross_price', 0)) for i in items)
 
 
-def get_client_by_id(client_id, *, company_id=None):
+def get_client_by_id(client_id, *, company_id=None, fresh=False):
+    """`fresh` skips the cached copy: a document's SDI code and fiscal data, or a
+    client about to be rewritten, must reflect edits made in the FIC UI."""
     if company_id is None:
         company_id = COMPANY_ID
     resource = f"client_{client_id}"
-    hit = cache.get(resource, company_id, ttl=timedelta(hours=24))
+    hit = None if fresh else cache.get(resource, company_id, ttl=timedelta(hours=24))
     if hit is not None:
         return hit
     try:
@@ -400,6 +444,14 @@ def _repoint_payments(orig_payments, *, to_account_id, from_account_id=None, pay
     return lines, changed
 
 
+def _keep_number(data, doc):
+    """FIC answers 422 "The number field is required" to an issued-document modify without it."""
+    for key in ("number", "numeration"):
+        if key not in data and doc.get(key) is not None:
+            data[key] = doc[key]
+    return data
+
+
 def _edit_registered_payment(
     orig_payments, *, payment_id, paid_date=None, payment_account_id=None,
     status=None,
@@ -520,10 +572,13 @@ def _replace_payment(orig_payments, *, payment_id, replacements):
             line = {
                 "amount": replacement["amount"],
                 "due_date": replacement.get("due_date") or default_due_date,
-                "status": "paid",
-                "paid_date": replacement["paid_date"],
-                "payment_account": {"id": replacement["payment_account_id"]},
+                "status": "not_paid",
             }
+            # A line without settlement fields stays open (partial payment, new due date).
+            if "paid_date" in replacement:
+                line["status"] = "paid"
+                line["paid_date"] = replacement["paid_date"]
+                line["payment_account"] = {"id": replacement["payment_account_id"]}
             if payment_terms is not None:
                 line["payment_terms"] = payment_terms
             lines.append(line)
@@ -541,6 +596,8 @@ MAX_LIST_PAGES = 100
 # giving up, honouring a Retry-After header when present.
 RATE_LIMIT_MAX_RETRIES = 4
 RATE_LIMIT_BASE_DELAY = 1.0
+# A Retry-After is server-supplied: never let it park a shared worker for long.
+RATE_LIMIT_MAX_SLEEP = 10.0
 
 
 def _list_page(list_fn, **kwargs):
@@ -557,7 +614,8 @@ def _list_page(list_fn, **kwargs):
                 retry_after = float((exc.headers or {}).get("Retry-After"))
             except (TypeError, ValueError):
                 retry_after = None
-            time.sleep(retry_after if retry_after is not None else delay)
+            time.sleep(min(retry_after if retry_after is not None else delay,
+                           RATE_LIMIT_MAX_SLEEP))
             delay *= 2
 
 
@@ -599,6 +657,11 @@ def fetch_all_pages(list_fn, **kwargs):
     return items, meta
 
 
+SUPPLIER_ENTITY_FIELDS = ("name", "type", "vat_number", "tax_code", "address_street",
+                          "address_city", "address_postal_code", "address_province",
+                          "country", "country_iso", "certified_email")
+
+
 def build_entity_from_client(client_id, client_data=None):
     if not client_data:
         client_data = get_client_by_id(client_id)
@@ -625,26 +688,208 @@ def build_entity_from_client(client_id, client_data=None):
 
 def build_items_list(items_data, negate=False):
     items_list = []
-    for item in items_data:
+    vat_types = None
+    for index, item in enumerate(items_data):
         vat_rate = item.get("vat_rate", 22)
         net_price = item["net_price"]
         if negate:
             net_price = -abs(net_price)
+        # A real VAT code wins over a bare rate: several codes share 0%, and only
+        # the id selects the nature code. `value` comes from FIC, never the caller.
+        vat = {"id": 0, "value": vat_rate}
+        if item.get("vat_id") is not None:
+            if item.get("vat_value") is not None:
+                # Tokens without the settings scope get 403 on the VAT types list.
+                # The rate only drives the amount due, and FIC rejects a document
+                # whose payments do not match the total it computes from the id.
+                vat = {"id": item["vat_id"], "value": item["vat_value"]}
+            else:
+                if vat_types is None:
+                    try:
+                        vat_types = fetch_vat_types()
+                    except ApiException as exc:
+                        raise ValueError(
+                            f"Riga {index + 1}: impossibile leggere i codici IVA da FIC "
+                            f"({exc.status}); indicare anche vat_value"
+                        ) from exc
+                matches = [v for v in vat_types if v.get("id") == item["vat_id"]]
+                if not matches:
+                    raise ValueError(
+                        f"Riga {index + 1}: vat_id {item['vat_id']} non esiste tra i codici IVA attivi"
+                    )
+                vat = {"id": item["vat_id"], "value": matches[0].get("value", 0)}
         items_list.append({
             "name": item["name"],
             "description": item.get("description", ""),
             "qty": item["qty"],
             "net_price": net_price,
-            "vat": {"id": 0, "value": vat_rate}
+            "vat": vat
         })
     return items_list
 
 
+def _money(value):
+    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def invoice_totals(items_list):
+    """Net and gross the way FIC computes them: VAT on the net summed per rate.
+
+    Algebraic, so a negative credit line reduces the amount due. FIC rejects a
+    document whose payments do not equal this gross.
+    """
+    by_rate = {}
+    for item in items_list:
+        rate = Decimal(str(item["vat"]["value"]))
+        line = Decimal(str(item["qty"])) * Decimal(str(item["net_price"]))
+        by_rate[rate] = by_rate.get(rate, Decimal("0")) + line
+    net = sum(by_rate.values(), Decimal("0"))
+    vat = sum((_money(n * r / 100) for r, n in by_rate.items()), Decimal("0"))
+    return float(_money(net)), float(_money(net + vat))
+
+
+CLICKUP_TAG_RE = re.compile(r"ClickUp:\s*([A-Za-z0-9]+)")
+LANGUAGES = {"en": "English", "it": "Italiano"}
+SDI_CODE_RE = re.compile(r"[A-Z0-9]{6,7}")
+
+
+def _plain(value):
+    return getattr(value, "value", value)
+
+
+def _day(value):
+    return str(value)[:10] if value else None
+
+
+def find_billed_cards(client_id, task_ids, invoice_date):
+    """Which of these ClickUp cards a client's FIC documents already carry.
+
+    The `ClickUp: <id>` line tag is the join key: the first tag on a line, the same
+    rule lib/fic-api.js parseClickUpTaskId applies. Read live, every call.
+    """
+    wanted = sorted(set(task_ids))
+    hits, credit_lines, scanned = [], [], 0
+    for doc_type in ("invoice", "credit_note"):
+        raw, _ = fetch_all_pages(
+            issued_api.list_issued_documents,
+            company_id=COMPANY_ID, type=doc_type, q=f"entity.id = {client_id}",
+        )
+        for summary in raw:
+            doc_id = summary.to_dict().get("id")
+            d = issued_api.get_issued_document(
+                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+            ).data.to_dict()
+            scanned += 1
+            ref = {"doc_id": doc_id, "number": d.get("number"), "date": _day(d.get("date"))}
+            for line in d.get("items_list") or []:
+                net = line.get("net_price", 0)
+                tag = CLICKUP_TAG_RE.search(line.get("description") or "")
+                if tag and tag.group(1) in wanted:
+                    hits.append({"task_id": tag.group(1), **ref, "type": doc_type, "net_price": net})
+                if doc_type == "invoice" and not tag and (net or 0) < 0:
+                    credit_lines.append({"name": line.get("name"), **ref, "net_price": net})
+
+    year = int(invoice_date[:4])
+    company_docs, _ = fetch_all_pages(
+        issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice",
+        q=f"date >= '{year}-01-01' and date <= '{year}-12-31'",
+    )
+    rows = [d.to_dict() for d in company_docs]
+    numbers = [r.get("number") for r in rows if (r.get("number") or 0) > 0]
+    dates = [_day(r.get("date")) for r in rows if r.get("date")]
+    return {
+        "client_id": client_id,
+        "hits": hits,
+        "credit_lines": credit_lines,
+        "numeration": {
+            "year": year,
+            "last_number": max(numbers) if numbers else None,
+            "last_date": max(dates) if dates else None,
+        },
+        "documents_scanned": scanned,
+        "task_ids_sha256": hashlib.sha256("\n".join(wanted).encode()).hexdigest(),
+        "fetched_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+
+
+def verify_invoice(args):
+    """Compare a document on FIC with what was meant to be issued, line by line."""
+    doc = issued_api.get_issued_document(
+        company_id=COMPANY_ID, document_id=args["document_id"], fieldset="detailed"
+    ).data
+    d = doc.to_dict()
+    # The SDK keeps these on the model but strips them from to_dict().
+    amount_net, amount_gross = doc.amount_net, doc.amount_gross
+    mismatches = []
+
+    def check(field, expected, actual, line=None):
+        if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+            same = abs(expected - actual) < 0.005
+        else:
+            same = expected == actual
+        if not same:
+            row = {"field": field, "expected": expected, "actual": actual}
+            if line is not None:
+                row["line"] = line
+            mismatches.append(row)
+
+    entity = d.get("entity") or {}
+    check("type", "invoice", _plain(d.get("type")))
+    check("client_id", args["client_id"], entity.get("id"))
+    check("date", args["date"], _day(d.get("date")))
+    check("amount_net", args["expected_net"], amount_net)
+    check("amount_gross", args["expected_gross"], amount_gross)
+    payments = d.get("payments_list") or []
+    check("payments_total", args["expected_gross"],
+          float(_money(sum(Decimal(str(p.get("amount") or 0)) for p in payments))))
+    currency = (d.get("currency") or {}).get("id")
+    if currency is not None:
+        check("currency", "EUR", currency)
+    if args.get("language"):
+        check("language", args["language"], (d.get("language") or {}).get("code"))
+    if args.get("subject") is not None:
+        check("subject", args["subject"], d.get("subject"))
+
+    expected_items = args["items"]
+    actual_items = d.get("items_list") or []
+    check("line_count", len(expected_items), len(actual_items))
+    for number, (want, got) in enumerate(zip(expected_items, actual_items), start=1):
+        check("name", want["name"], got.get("name"), number)
+        check("description", (want.get("description") or "").strip(),
+              (got.get("description") or "").strip(), number)
+        check("qty", want["qty"], got.get("qty"), number)
+        check("net_price", want["net_price"], got.get("net_price"), number)
+        if want.get("vat_id") is not None:
+            check("vat_id", want["vat_id"], (got.get("vat") or {}).get("id"), number)
+
+    return {
+        "ok": not mismatches,
+        "mismatches": mismatches,
+        "document": {
+            "id": d.get("id"), "number": d.get("number"), "year": d.get("year"),
+            "date": _day(d.get("date")), "client": entity.get("name"),
+            "amount_net": amount_net, "amount_gross": amount_gross,
+            "e_invoice": d.get("e_invoice"), "ei_status": _plain(d.get("ei_status")),
+            "locked": d.get("locked"), "url": d.get("url"),
+        },
+        "fetched_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+
+
 def fetch_vat_types():
     """Return the company's usable VAT types as plain dictionaries."""
-    response = info_api.list_vat_types(company_id=COMPANY_ID, fieldset="detailed")
+    try:
+        vat_types = info_api.list_vat_types(company_id=COMPANY_ID, fieldset="detailed").data
+    except ApiException as exc:
+        if exc.status != 403:
+            raise
+        # Tokens without the settings scope get 403 here; the issued-documents
+        # pre-create info carries the same list under the invoice scope.
+        vat_types = issued_api.get_issued_document_pre_create_info(
+            company_id=COMPANY_ID, type="invoice"
+        ).data.to_dict().get("vat_types_list")
     result = []
-    for vat_type in response.data or []:
+    for vat_type in vat_types or []:
         value = vat_type.to_dict() if hasattr(vat_type, "to_dict") else dict(vat_type)
         if not value.get("is_disabled", False):
             result.append(value)
@@ -727,23 +972,44 @@ def preserve_payment(payment):
 def build_issued_document(doc_type, client_id, items_data, date_str, payment_days,
                           visible_subject, negate_prices=False, source_invoice_id=None,
                           revenue_center=None, e_invoice_type=None,
-                          related_documents=None, supplier_tax_regime=None):
+                          related_documents=None, supplier_tax_regime=None,
+                          language=None, subject=None, e_invoice=True,
+                          expected_net=None, expected_gross=None, ei_code=None,
+                          supplier_id=None, numeration=None, number=None,
+                          payment_status=None, debt_vat_detect=None):
     # Every issued document — autofatture proprie included — needs a recipient
     # entity carrying valid fiscal data (vat_number / tax_code), otherwise the
     # e-invoice is rejected by SDI. For an "autofattura propria" the recipient is
     # the company itself, registered in its own anagrafica: the caller passes that
     # registry id as client_id. The company-info endpoint does NOT expose the
     # fiscal identity, so we never fabricate an entity from it.
-    if not client_id:
-        return None, (
-            "client_id obbligatorio: indica l'ID dell'anagrafica (per l'autofattura "
-            "propria, la propria azienda registrata in anagrafica). Usa list_clients "
-            "per trovarlo."
-        )
-    client_data = get_client_by_id(client_id)
-    if not client_data:
-        return None, f"Cliente con ID {client_id} non trovato"
-    entity = build_entity_from_client(client_id, client_data)
+    # A self-supplier invoice (TD17/18/19) names the supplier, which for a
+    # foreign counterparty exists only in the supplier registry.
+    if supplier_id:
+        try:
+            client_data = suppliers_api.get_supplier(
+                company_id=COMPANY_ID, supplier_id=supplier_id).data.to_dict()
+        except ApiException:
+            return None, f"Fornitore con ID {supplier_id} non trovato"
+        entity = {"id": supplier_id, **{
+            k: client_data[k] for k in SUPPLIER_ENTITY_FIELDS if client_data.get(k) is not None
+        }}
+    else:
+        if not client_id:
+            return None, (
+                "client_id obbligatorio: indica l'ID dell'anagrafica (per l'autofattura "
+                "propria, la propria azienda registrata in anagrafica). Usa list_clients "
+                "per trovarlo."
+            )
+        client_data = get_client_by_id(client_id, fresh=True)
+        if not client_data:
+            return None, f"Cliente con ID {client_id} non trovato"
+        entity = build_entity_from_client(client_id, client_data)
+    if ei_code is not None:
+        ei_code = ei_code.strip().upper()
+        if not SDI_CODE_RE.fullmatch(ei_code):
+            return None, f"ei_code '{ei_code}' non valido: 7 caratteri alfanumerici (6 per la PA)"
+        entity["ei_code"] = ei_code
 
     if revenue_center:
         known = fetch_revenue_centers(company_id=COMPANY_ID)
@@ -753,7 +1019,13 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
                 f"Disponibili: {known}. Crearli da web FIC (Impostazioni → Centri di costo/ricavo)."
             )
 
-    items_list = build_items_list(items_data, negate=False)
+    try:
+        items_list = build_items_list(items_data, negate=False)
+    except ValueError as exc:
+        return None, str(exc)
+
+    if language is not None and language not in LANGUAGES:
+        return None, f"language '{language}' non supportata: usare {sorted(LANGUAGES)}"
 
     invoice_date = datetime.strptime(date_str, "%Y-%m-%d")
     due_date = invoice_date + timedelta(days=payment_days)
@@ -762,6 +1034,26 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
         for i in items_list
     )
     result_total = -total_abs if negate_prices else total_abs
+
+    if doc_type == "self_supplier_invoice":
+        # FIC rejects an installment that differs from its own total (VAT per rate).
+        total_abs = result_total = invoice_totals(items_list)[1]
+
+    # An invoice may carry a negative credit line, so its amount due is algebraic.
+    # The other document types keep their sign handling.
+    if doc_type == "invoice":
+        net_total, gross_total = invoice_totals(items_list)
+        if gross_total <= 0:
+            return None, f"Il totale della fattura deve essere positivo (netto {net_total})"
+        for field, expected, actual in (("expected_net", expected_net, net_total),
+                                        ("expected_gross", expected_gross, gross_total)):
+            if expected is not None and abs(expected - actual) >= 0.005:
+                return None, (
+                    f"{field} {expected} non corrisponde al totale calcolato {actual}. "
+                    f"Nessun documento creato."
+                )
+        total_abs = gross_total
+        result_total = gross_total
 
     body_data = {
         "type": doc_type,
@@ -772,14 +1064,20 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
         "payments_list": [{
             "amount": round(total_abs, 2),
             "due_date": due_date.strftime("%Y-%m-%d"),
-            "status": "not_paid",
+            "status": payment_status or "not_paid",
             "payment_terms": {"days": payment_days, "type": "standard"}
         }]
     }
+    if debt_vat_detect is not None:
+        body_data["extra_data"] = {"debt_vat_detect": debt_vat_detect}
 
+    if language:
+        body_data["language"] = {"code": language, "name": LANGUAGES[language]}
+    if subject is not None:
+        body_data["subject"] = subject
     if revenue_center:
         body_data["rc_center"] = revenue_center
-    if doc_type in ("invoice", "credit_note", "self_own_invoice", "self_supplier_invoice"):
+    if e_invoice and doc_type in ("invoice", "credit_note", "self_own_invoice", "self_supplier_invoice"):
         body_data["e_invoice"] = True
         body_data["ei_data"] = {"payment_method": "MP05"}
     if doc_type == "self_supplier_invoice":
@@ -808,6 +1106,10 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
         }
     if source_invoice_id:
         body_data["original_document"] = {"id": source_invoice_id}
+    if numeration is not None:
+        body_data["numeration"] = numeration
+    if number is not None:
+        body_data["number"] = number
 
     response = issued_api.create_issued_document(
         company_id=COMPANY_ID,
@@ -840,6 +1142,13 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
 
 @app.list_tools()
 async def list_tools():
+    tools = _all_tools()
+    if REMOTE_MODE:
+        tools = [t for t in tools if t.name not in LOCAL_FILESYSTEM_TOOLS]
+    return tools
+
+
+def _all_tools():
     item_schema = {
         "type": "object",
         "additionalProperties": False,
@@ -847,9 +1156,10 @@ async def list_tools():
             "name": {"type": "string", "description": "Nome prodotto/servizio"},
             "description": {"type": "string", "description": "Descrizione estesa"},
             "qty": {"type": "number", "description": "Quantità"},
-            "net_price": {"type": "number", "description": "Prezzo netto unitario (sempre positivo)"},
+            "net_price": {"type": "number", "description": "Prezzo netto unitario. Positivo; su create_invoice è ammesso negativo per una riga di credito, se il totale resta positivo."},
             "vat_rate": {"type": "number", "description": "Aliquota IVA (es. 22). Se più codici hanno la stessa aliquota, usare vat_id."},
-            "vat_id": {"type": "integer", "description": "ID del codice IVA FIC (necessario per aliquote 0% con natura specifica)"}
+            "vat_id": {"type": "integer", "description": "ID del codice IVA FIC (necessario per aliquote 0% con natura specifica). Prevale su vat_rate."},
+            "vat_value": {"type": "number", "description": "Aliquota % del vat_id. Evita la lettura dei codici IVA, che richiede lo scope impostazioni."}
         },
         "required": ["name", "qty", "net_price"]
     }
@@ -1025,11 +1335,50 @@ async def list_tools():
                     "date": {"type": "string", "description": "Data YYYY-MM-DD (default: oggi)"},
                     "payment_days": {"type": "integer", "description": "Giorni pagamento (default: 30)"},
                     "visible_subject": {"type": "string", "description": "Oggetto visibile"},
-                    "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, deve esistere — vedi list_cost_centers)"}
+                    "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, deve esistere — vedi list_cost_centers)"},
+                    "language": {"type": "string", "enum": ["en", "it"], "description": "Lingua del documento"},
+                    "subject": {"type": "string", "description": "Oggetto interno del documento"},
+                    "e_invoice": {"type": "boolean", "description": "Marca il documento come fattura elettronica (default: true)"},
+                    "expected_net": {"type": "number", "description": "Se indicato, il documento non viene creato quando il netto calcolato è diverso"},
+                    "expected_gross": {"type": "number", "description": "Se indicato, il documento non viene creato quando il lordo calcolato è diverso"},
+                    "ei_code": {"type": "string", "description": "Codice destinatario SDI per questa fattura. Default: quello in anagrafica cliente, letto live (0000000 se assente)"}
                 },
                 "required": ["client_id", "items"]
             },
             annotations=_ann(),
+        ),
+        Tool(
+            name="find_billed_cards",
+            description="Dice quali card ClickUp compaiono già sui documenti FIC di un cliente (tag 'ClickUp: <id>' sulle righe di fatture e note di credito), elenca le righe di credito e l'ultimo numero/data di fattura dell'anno. Sola lettura, sempre live.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "client_id": {"type": "integer", "description": "ID cliente"},
+                    "task_ids": {"type": "array", "items": {"type": "string"}, "description": "ID delle card ClickUp da cercare"},
+                    "invoice_date": {"type": "string", "description": "Data della nuova fattura YYYY-MM-DD: sceglie l'anno di numerazione"}
+                },
+                "required": ["client_id", "task_ids", "invoice_date"]
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="verify_invoice",
+            description="Rilegge un documento da FIC e lo confronta riga per riga con quanto doveva essere emesso. Ritorna ok e l'elenco delle differenze. Sola lettura.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "description": "ID documento FIC"},
+                    "client_id": {"type": "integer", "description": "ID cliente atteso"},
+                    "date": {"type": "string", "description": "Data attesa YYYY-MM-DD"},
+                    "items": {"type": "array", "items": item_schema},
+                    "expected_net": {"type": "number", "description": "Netto atteso"},
+                    "expected_gross": {"type": "number", "description": "Lordo atteso"},
+                    "language": {"type": "string", "description": "Lingua attesa (opzionale)"},
+                    "subject": {"type": "string", "description": "Oggetto atteso (opzionale)"}
+                },
+                "required": ["document_id", "client_id", "date", "items", "expected_net", "expected_gross"]
+            },
+            annotations=_ann(read_only=True, idempotent=True),
         ),
         Tool(
             name="create_self_own_invoice",
@@ -1050,11 +1399,12 @@ async def list_tools():
         ),
         Tool(
             name="create_self_supplier_invoice",
-            description="Crea autofattura per fornitore (self_supplier_invoice, bozza) completa dei dati XML fiscali: TipoDocumento TD17/TD18/TD19 e DatiFattureCollegate. TD17: servizi dall'estero; TD18: beni intra-UE; TD19: beni da soggetti non residenti ex art. 17 c.2. L'azienda figura come cliente e la controparte come fornitore. IMPORTANTE: la scelta fiscale va confermata dall'utente/commercialista prima dell'esecuzione. Richiede scope OAuth issued_documents.self_invoices.",
+            description="Crea autofattura per fornitore (self_supplier_invoice, bozza) completa dei dati XML fiscali: TipoDocumento TD17/TD18/TD19 e DatiFattureCollegate. TD17: servizi dall'estero; TD18: beni intra-UE; TD19: beni da soggetti non residenti ex art. 17 c.2. L'azienda figura come cliente e la controparte come fornitore: passare supplier_id (anagrafica fornitori) oppure client_id. IMPORTANTE: la scelta fiscale va confermata dall'utente/commercialista prima dell'esecuzione. Richiede scope OAuth issued_documents.self_invoices.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "client_id": {"type": "integer", "description": "ID della controparte (fornitore) registrata in anagrafica"},
+                    "supplier_id": {"type": "integer", "description": "ID del fornitore nell'anagrafica fornitori (vedi list_suppliers). Usare questo OPPURE client_id."},
+                    "client_id": {"type": "integer", "description": "In alternativa a supplier_id: ID della controparte registrata come cliente"},
                     "items": {"type": "array", "items": item_schema},
                     "date": {"type": "string", "description": "Data YYYY-MM-DD (default: oggi)"},
                     "payment_days": {"type": "integer", "description": "Giorni pagamento (default: 30)"},
@@ -1083,9 +1433,13 @@ async def list_tools():
                         "type": "string",
                         "pattern": "^RF[0-9]{2}$",
                         "description": "RegimeFiscale XML del cedente/prestatore (default RF18)"
-                    }
+                    },
+                    "numeration": {"type": "string", "description": "Serie di numerazione FIC (es. \"/AF\"; \"\" = serie predefinita). Se omessa ed esistono serie con nome per l'anno, la creazione è rifiutata e le serie vengono elencate con il prossimo numero."},
+                    "number": {"type": "integer", "minimum": 1, "description": "Numero nella serie (default: prossimo numero assegnato da FIC)"},
+                    "payment_status": {"type": "string", "enum": ["not_paid", "reversed"], "description": "Stato della rata: reversed = stornato (opzionale; se omesso: not_paid)"},
+                    "debt_vat_detect": {"type": "boolean", "description": "Rilevazioni → \"Rileva IVA a debito\" (opzionale; se omesso non viene impostato)"}
                 },
-                "required": ["client_id", "items", "e_invoice_type", "related_documents"]
+                "required": ["items", "e_invoice_type", "related_documents"]
             },
             annotations=_ann(),
         ),
@@ -1141,7 +1495,7 @@ async def list_tools():
         ),
         Tool(
             name="update_document",
-            description="Modifica parziale di un documento non bloccato e non ancora inviato allo SDI (fattura, NDC, proforma). Passa solo i campi da aggiornare. Le righe richiedono vat_id oppure un vat_rate non ambiguo. I pagamenti pagati sono preservati e una modifica che renderebbe incoerente il loro totale viene rifiutata. Usa preview=true per calcolare la richiesta senza scrivere. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire (preview escluso).",
+            description="Modifica parziale di un documento non bloccato e non ancora inviato allo SDI (fattura, NDC, proforma, autofattura). Permette anche di cambiare numero e serie di numerazione. Passa solo i campi da aggiornare. Le righe richiedono vat_id oppure un vat_rate non ambiguo. I pagamenti pagati sono preservati e una modifica che renderebbe incoerente il loro totale viene rifiutata. Usa preview=true per calcolare la richiesta senza scrivere. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire (preview escluso).",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1155,7 +1509,10 @@ async def list_tools():
                         "items": item_schema,
                         "description": "Nuove righe documento (opzionale). Per NDC, importi sempre positivi."
                     },
-                    "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, mantiene quello esistente se non passato)"}
+                    "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, mantiene quello esistente se non passato)"},
+                    "number": {"type": "integer", "minimum": 1, "description": "Nuovo numero del documento (opzionale)"},
+                    "numeration": {"type": "string", "description": "Nuova serie di numerazione, es. \"/AF\" (\"\" = predefinita; opzionale)"},
+                    "debt_vat_detect": {"type": "boolean", "description": "Rilevazioni → \"Rileva IVA a debito\" (opzionale; se omesso non viene impostato)"}
                     ,"preview": {"type": "boolean", "description": "Calcola e mostra la modifica senza scrivere (default: false)"}
                 },
                 "required": ["document_id"]
@@ -1207,7 +1564,7 @@ async def list_tools():
                 },
                 "required": ["document_id"]
             },
-            annotations=_ann(),
+            annotations=_ann(destructive=True),
         ),
         Tool(
             name="get_invoice_status",
@@ -1234,7 +1591,7 @@ async def list_tools():
                 },
                 "required": ["document_id"]
             },
-            annotations=_ann(),
+            annotations=_ann(destructive=True),
         ),
         Tool(
             name="list_received_documents",
@@ -1355,7 +1712,7 @@ async def list_tools():
         ),
         Tool(
             name="replace_payments",
-            description="Sostituisce una singola rata identificata da payment_id con una o più rate pagate in UNA sola modifica del documento, preservando tutte le altre rate. Ogni replacement richiede amount, payment_account_id e paid_date; la somma deve coincidere esattamente con l'importo originale. Funziona su documenti ricevuti (default) ed emessi. Usa preview=true per validare senza scrivere. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma prima dell'esecuzione.",
+            description="Sostituisce una singola rata identificata da payment_id con una o più rate in UNA sola modifica del documento, preservando tutte le altre rate. Un replacement con payment_account_id e paid_date è pagato; senza entrambi resta aperto (non pagato) con la sua due_date: così si registra un pagamento parziale lasciando aperto il residuo, o si sposta la scadenza di una rata aperta. La somma deve coincidere esattamente con l'importo originale. Funziona su documenti ricevuti (default) ed emessi. Usa preview=true per validare senza scrivere. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma prima dell'esecuzione.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1364,7 +1721,7 @@ async def list_tools():
                     "replacements": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Nuove rate pagate; la somma degli importi deve uguagliare la rata originale",
+                        "description": "Nuove rate (pagate o aperte); la somma degli importi deve uguagliare la rata originale",
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
@@ -1374,7 +1731,7 @@ async def list_tools():
                                 "paid_date": {"type": "string", "description": "YYYY-MM-DD"},
                                 "due_date": {"type": "string", "description": "YYYY-MM-DD; default: scadenza originale"},
                             },
-                            "required": ["amount", "payment_account_id", "paid_date"],
+                            "required": ["amount"],
                         },
                     },
                     "document_type": {"type": "string", "description": "received (default) o issued"},
@@ -1653,6 +2010,88 @@ async def list_tools():
 
 @app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+    if REMOTE_MODE and name in LOCAL_FILESYSTEM_TOOLS:
+        return [TextContent(type="text", text=json.dumps({
+            "success": False,
+            "error": f"'{name}' legge file dal disco del server e non è disponibile "
+                     f"sul server remoto. Usalo con il server locale (stdio)."
+        }, ensure_ascii=False))]
+    # The FIC SDK is blocking: run it on a dedicated, bounded pool so one slow call
+    # does not stall other clients (or token verification, which uses the default
+    # pool). The copied context carries the caller's bound token (see auth.py).
+    token = auth.current_token.get()
+    release = None
+    if token:
+        release = await _take_token_slot(auth.token_fingerprint(token))
+        if release is None:
+            return _busy("Troppe operazioni in corso con questo token")
+    ctx = contextvars.copy_context()
+    try:
+        fut = _TOOL_EXECUTOR.submit(ctx.run, _call_tool_sync, name, arguments)
+    except BaseException:
+        if release:
+            release()
+        raise
+    if release:
+        # Runs on completion or cancellation, so a slot is held exactly while its
+        # call is queued or running, even after the client has gone away.
+        loop = asyncio.get_running_loop()
+        fut.add_done_callback(lambda _f: loop.call_soon_threadsafe(release))
+    waiter = asyncio.wrap_future(fut)
+    try:
+        done, _ = await asyncio.wait({waiter}, timeout=TOOL_QUEUE_TIMEOUT_SECONDS)
+        # Only a call that has not started is dropped: one already running may be
+        # writing to FIC, so it is awaited to the end rather than reported failed.
+        if not done and fut.cancel():
+            return _busy("Server occupato")
+        return await waiter
+    except asyncio.CancelledError:
+        fut.cancel()  # the client went away: drop the call if it has not started
+        raise
+
+
+def _busy(reason: str) -> list[TextContent]:
+    return [TextContent(type="text", text=json.dumps({
+        "success": False, "error": f"{reason}: nessuna azione eseguita, riprova tra poco."
+    }, ensure_ascii=False))]
+
+
+_TOOL_EXECUTOR = ThreadPoolExecutor(
+    max_workers=int(os.getenv("FIC_TOOL_WORKERS", "16")), thread_name_prefix="fic-tool")
+# Per-token share of the pool, so one token holder cannot starve the others:
+# a token's extra calls wait for its own slots, not for shared workers.
+TOOL_CALLS_PER_TOKEN = 4
+TOOL_QUEUE_TIMEOUT_SECONDS = 30.0
+_token_gates: dict[str, list] = {}  # fingerprint -> [Semaphore, calls holding or waiting]
+
+
+async def _take_token_slot(fp: str):
+    """Wait for one of the token's slots. Returns the function that frees it
+    (to be called on the event loop), or None if none freed up in time."""
+    gate = _token_gates.setdefault(fp, [asyncio.Semaphore(TOOL_CALLS_PER_TOKEN), 0])
+    gate[1] += 1
+
+    def leave():
+        gate[1] -= 1
+        if gate[1] == 0:
+            _token_gates.pop(fp, None)
+
+    def release():
+        gate[0].release()
+        leave()
+
+    try:
+        await asyncio.wait_for(gate[0].acquire(), TOOL_QUEUE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        leave()
+        return None
+    except BaseException:
+        leave()
+        raise
+    return release
+
+
+def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
     try:
         if name == "list_invoices":
             year = arguments.get("year", 2024)
@@ -1720,6 +2159,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if hasattr(pa, 'to_dict'):
                     pa = pa.to_dict()
                 payments.append({
+                    "id": p.get("id"),
                     "amount": p.get("amount"),
                     "due_date": str(p.get("due_date", "")),
                     "status": str(p.get("status", "")).replace("IssuedDocumentStatus.", ""),
@@ -1739,7 +2179,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "items": items,
                 "payments": payments,
                 "ei_status": d.get("ei_status"),
-                "original_document": d.get("original_document")
+                "original_document": d.get("original_document"),
+                "debt_vat_detect": (d.get("extra_data") or {}).get("debt_vat_detect"),
             }
             if d.get("rc_center"):
                 result["revenue_center"] = d["rc_center"]
@@ -1828,7 +2269,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "update_client":
             client_id = arguments["client_id"]
-            orig = get_client_by_id(client_id)
+            orig = get_client_by_id(client_id, fresh=True)
             if not orig:
                 return [TextContent(type="text", text=json.dumps({"success": False, "error": f"Cliente {client_id} non trovato"}, ensure_ascii=False))]
             fields = ["name", "vat_number", "tax_code", "ei_code", "certified_email",
@@ -1845,6 +2286,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 client_id=client_id,
                 modify_client_request={"data": client_data}
             )
+            cache.invalidate(f"client_{client_id}", COMPANY_ID)
             d = response.data.to_dict()
             result = {
                 "success": True,
@@ -1948,6 +2390,12 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 payment_days=arguments.get("payment_days", 30),
                 visible_subject=arguments.get("visible_subject", ""),
                 revenue_center=arguments.get("revenue_center"),
+                language=arguments.get("language"),
+                subject=arguments.get("subject"),
+                e_invoice=arguments.get("e_invoice", True),
+                expected_net=arguments.get("expected_net"),
+                expected_gross=arguments.get("expected_gross"),
+                ei_code=arguments.get("ei_code"),
             )
             if error:
                 return [TextContent(type="text", text=json.dumps({"success": False, "error": error}, ensure_ascii=False))]
@@ -1970,6 +2418,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "create_self_supplier_invoice":
+            if bool(arguments.get("client_id")) == bool(arguments.get("supplier_id")):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "Indicare supplier_id (anagrafica fornitori) oppure client_id, non entrambi."
+                }, ensure_ascii=False))]
             e_invoice_type = arguments.get("e_invoice_type")
             if not e_invoice_type:
                 return [TextContent(type="text", text=json.dumps({
@@ -2010,11 +2463,40 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     "success": False,
                     "error": "supplier_tax_regime deve avere formato RF seguito da due cifre."
                 }, ensure_ascii=False))]
+            date_str = arguments.get("date", datetime.now().strftime("%Y-%m-%d"))
+            numeration = arguments.get("numeration")
+            if numeration is None:
+                # Omitting the series makes FIC use the default one, which restarted
+                # at n. 1 when the year's autofatture lived in a named series.
+                # Raw JSON: FIC sends empty maps as [] (e.g. dn_numerations), which
+                # the SDK's pre-create model rejects.
+                raw = issued_api.get_issued_document_pre_create_info_without_preload_content(
+                    company_id=COMPANY_ID, type="self_supplier_invoice"
+                )
+                if raw.status != 200:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"Impossibile leggere le serie di numerazione (HTTP {raw.status}): indicare numeration (\"\" = serie predefinita)."
+                    }, ensure_ascii=False))]
+                numerations = (json.loads(raw.data).get("data") or {}).get("numerations")
+                series = (numerations.get(date_str[:4]) if isinstance(numerations, dict) else None) or {}
+                series = series if isinstance(series, dict) else {}
+                if any(name != "" for name in series):
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"Per il {date_str[:4]} esistono serie di numerazione delle autofatture con nome: indicare numeration (e se serve number). Nessun documento creato.",
+                        "series": series,
+                    }, ensure_ascii=False))]
             result, error = build_issued_document(
                 doc_type="self_supplier_invoice",
-                client_id=arguments["client_id"],
+                client_id=arguments.get("client_id"),
+                supplier_id=arguments.get("supplier_id"),
                 items_data=arguments["items"],
-                date_str=arguments.get("date", datetime.now().strftime("%Y-%m-%d")),
+                date_str=date_str,
+                numeration=numeration,
+                number=arguments.get("number"),
+                payment_status=arguments.get("payment_status"),
+                debt_vat_detect=arguments.get("debt_vat_detect"),
                 payment_days=arguments.get("payment_days", 30),
                 visible_subject=arguments.get("visible_subject", ""),
                 revenue_center=arguments.get("revenue_center"),
@@ -2079,7 +2561,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 }, ensure_ascii=False))]
 
             client_id = orig.get("entity", {}).get("id")
-            client_data = get_client_by_id(client_id) if client_id else None
+            client_data = get_client_by_id(client_id, fresh=True) if client_id else None
             entity = build_entity_from_client(client_id, client_data) if (client_id and client_data) else orig.get("entity", {})
 
             date_str = arguments.get("date") or str(orig.get("date", datetime.now().strftime("%Y-%m-%d")))
@@ -2091,7 +2573,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     "description": i.get("description", ""),
                     "qty": i.get("qty"),
                     "net_price": abs(i.get("net_price", 0)),
-                    "vat": {"id": 0, "value": i.get("vat", {}).get("value", 22)}
+                    "vat": {"id": i.get("vat", {}).get("id", 0), "value": i.get("vat", {}).get("value", 22)}
                 })
 
             orig_payments = orig.get("payments_list", [{}])
@@ -2235,8 +2717,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     )
             result_total = -total_abs if is_credit_note else total_abs
 
-            client_id = orig.get("entity", {}).get("id")
-            client_data = get_client_by_id(client_id) if client_id else None
+            # An autofattura's counterparty is a supplier: its id is not a client id.
+            client_id = orig.get("entity", {}).get("id") if doc_type != "self_supplier_invoice" else None
+            client_data = get_client_by_id(client_id, fresh=True) if client_id else None
             entity = build_entity_from_client(client_id, client_data) if (client_id and client_data) else orig.get("entity", {})
 
             if "revenue_center" in arguments:
@@ -2321,6 +2804,14 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 body_data["ei_data"] = {"payment_method": "MP05"}
             if orig.get("original_document"):
                 body_data["original_document"] = orig["original_document"]
+            for key in ("number", "numeration"):
+                if key in arguments:
+                    body_data[key] = arguments[key]
+            _keep_number(body_data, orig)
+            if "debt_vat_detect" in arguments:
+                body_data["extra_data"] = {
+                    **{k: v for k, v in (orig.get("extra_data") or {}).items() if v is not None},
+                    "debt_vat_detect": arguments["debt_vat_detect"]}
 
             if arguments.get("preview", False):
                 if calculated_totals is None:
@@ -2373,7 +2864,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             orig = response.data.to_dict()
 
             client_id = orig.get("entity", {}).get("id")
-            client_data = get_client_by_id(client_id) if client_id else None
+            client_data = get_client_by_id(client_id, fresh=True) if client_id else None
             entity = build_entity_from_client(client_id, client_data) if (client_id and client_data) else orig.get("entity", {})
 
             items_list = []
@@ -2386,7 +2877,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 items_list.append({
                     "name": iname, "description": idesc,
                     "qty": i.get("qty"), "net_price": i.get("net_price"),
-                    "vat": {"id": 0, "value": i.get("vat", {}).get("value", 22)}
+                    "vat": {"id": i.get("vat", {}).get("id", 0), "value": i.get("vat", {}).get("value", 22)}
                 })
 
             visible_subject = orig.get("visible_subject", "")
@@ -2727,6 +3218,16 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 )
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
+        elif name == "find_billed_cards":
+            result = find_billed_cards(
+                arguments["client_id"], arguments["task_ids"], arguments["invoice_date"]
+            )
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "verify_invoice":
+            result = verify_invoice(arguments)
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
         elif name == "check_numeration":
             year = arguments.get("year", datetime.now().year)
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
@@ -2851,7 +3352,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 )
             else:
                 upd = issued_api.modify_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, modify_issued_document_request=body
+                    company_id=COMPANY_ID, document_id=document_id, modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())}
                 )
             d = upd.data.to_dict()
             remaining = sum(
@@ -2953,7 +3454,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 )
             else:
                 issued_api.modify_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, modify_issued_document_request=body
+                    company_id=COMPANY_ID, document_id=document_id, modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())}
                 )
             return [TextContent(type="text", text=json.dumps({
                 "success": True, "document_id": document_id, "document_type": document_type,
@@ -3078,7 +3579,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             else:
                 issued_api.modify_issued_document(
                     company_id=COMPANY_ID, document_id=document_id,
-                    modify_issued_document_request=body,
+                    modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())},
                 )
             result["message"] = f"Modificato/i {len(changed)} pagamento/i."
             return [TextContent(type="text", text=json.dumps(
@@ -3143,7 +3644,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             else:
                 issued_api.modify_issued_document(
                     company_id=COMPANY_ID, document_id=document_id,
-                    modify_issued_document_request=body,
+                    modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())},
                 )
             result["message"] = f"Pagamento {payment_id} eliminato."
             return [TextContent(type="text", text=json.dumps(
@@ -3182,7 +3683,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         "success": False, "error": error,
                     }, ensure_ascii=False))]
                 unknown = set(replacement) - allowed_keys
-                missing = {"amount", "payment_account_id", "paid_date"} - set(replacement)
+                settlement = {"payment_account_id", "paid_date"}
+                required = {"amount"} | (settlement if settlement & set(replacement) else set())
+                missing = required - set(replacement)
                 if unknown or missing:
                     detail = (
                         f"campi mancanti {sorted(missing)}" if missing
@@ -3210,16 +3713,18 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                             "success": False,
                             "error": f"Replacement {index}: {date_key} deve essere YYYY-MM-DD.",
                         }, ensure_ascii=False))]
+                replacement_total += amount_decimal
+                if "payment_account_id" not in replacement:
+                    continue
                 account_id = replacement["payment_account_id"]
                 if not isinstance(account_id, int) or isinstance(account_id, bool):
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
                         "error": f"Replacement {index}: payment_account_id deve essere intero.",
                     }, ensure_ascii=False))]
-                replacement_total += amount_decimal
                 account_ids.add(account_id)
 
-            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            accounts = fetch_payment_accounts(company_id=COMPANY_ID) if account_ids else []
             valid_ids = {a.get("id") for a in accounts}
             unknown_accounts = sorted(account_ids - valid_ids)
             if unknown_accounts:
@@ -3280,7 +3785,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             else:
                 issued_api.modify_issued_document(
                     company_id=COMPANY_ID, document_id=document_id,
-                    modify_issued_document_request=body,
+                    modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())},
                 )
             result["message"] = (
                 f"Pagamento {payment_id} sostituito con {len(replacements)} rate "
@@ -4069,6 +4574,12 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text=f"Tool '{name}' non trovato")]
 
     except Exception as e:
+        if not EXPOSE_TRACEBACKS:
+            # Remote mode: str(e) of an ApiException carries FIC's response body
+            # (client and invoice data), which must not end up in the host's logs.
+            print(f"tool {name} failed: {type(e).__name__} {getattr(e, 'status', '') or ''}",
+                  file=sys.stderr)
+            return [TextContent(type="text", text=f"Errore: {str(e)}")]
         return [TextContent(type="text", text=f"Errore: {str(e)}\n{traceback.format_exc()}")]
 
 
@@ -4077,6 +4588,10 @@ async def main():
         await app.run(read, write, app.create_initialization_options())
 
 
-if __name__ == "__main__":
-    import asyncio
+def run():
+    """Console-script entry point (stdio)."""
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    run()

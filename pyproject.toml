@@ -40,6 +40,8 @@ dependencies = [
     "fattureincloud-python-sdk>=2.1.5",
     "mcp>=1.0.0",
     "python-dotenv>=1.0.0",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
 ]
 
 [project.urls]
@@ -49,7 +51,8 @@ Issues = "https://github.com/aringad/fattureincloud-mcp/issues"
 Author = "https://media-form.it"
 
 [project.scripts]
-fattureincloud-mcp = "server:main"
+fattureincloud-mcp = "server:run"
+fattureincloud-mcp-http = "http_server:main"
 
 [tool.setuptools]
-py-modules = ["server", "cache"]
+py-modules = ["server", "cache", "auth", "http_server"]

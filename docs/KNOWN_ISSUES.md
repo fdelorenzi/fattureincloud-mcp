@@ -43,15 +43,15 @@ Do not retry in a loop.
 
 **Status:** fix requested: derive gross from net + VAT when gross is null.
 
-## `create_invoice` ignores `vat_id` on creation (money path)
+## `create_invoice` needs `vat_value` on tokens without the settings scope (money path)
 
-A line created with a specific `vat_id` (for example a 0% non-taxable code for
-foreign clients) may be saved at the default 22%. `update_document` with the
-same `vat_id` applies it correctly.
+`create_invoice` now sends each line's `vat_id` to FIC. It needs that code's rate to
+compute the amount due, and it reads the rate from the VAT types list, which answers
+403 on a token without the settings scope.
 
-**Workaround:** after `create_invoice`, re-read the document with `get_invoice`
-and check `total` and VAT. Correct with `update_document` (preview first)
-**before** registering any payment.
+**Workaround:** pass `vat_value` with `vat_id` on each line. If the rate is wrong, FIC
+rejects the document because the payments do not match its total. Afterwards,
+`verify_invoice` compares the document on FIC with the intended lines.
 
 ## Payment IDs not exposed by `get_invoice` / `get_received_document`
 

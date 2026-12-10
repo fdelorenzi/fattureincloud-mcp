@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
+
+import auth
 
 
 def cache_root() -> Path:
@@ -26,8 +29,19 @@ def cache_disabled() -> bool:
     return os.environ.get("FIC_CACHE_DISABLED") == "1"
 
 
+def _company_dir(company_id: str | int) -> Path:
+    """Per-company cache dir. When a request token is bound (remote HTTP mode) the
+    dir is namespaced by the token's fingerprint, so one caller never reads data
+    another token fetched."""
+    root = cache_root()
+    token = auth.current_token.get()
+    if token is not None:
+        root = root / "tokens" / auth.token_fingerprint(token)
+    return root / str(company_id)
+
+
 def _cache_path(resource: str, company_id: str | int) -> Path:
-    return cache_root() / str(company_id) / f"{resource}.json"
+    return _company_dir(company_id) / f"{resource}.json"
 
 
 def get(
@@ -54,20 +68,26 @@ def put(resource: str, company_id: str | int, value: Any) -> None:
         return
     path = _cache_path(resource, company_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Write-then-rename so concurrent readers never see a half-written file.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{resource}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def invalidate(resource: str, company_id: str | int) -> None:
-    path = _cache_path(resource, company_id)
-    if path.exists():
-        path.unlink()
+    _cache_path(resource, company_id).unlink(missing_ok=True)
 
 
 def invalidate_all(company_id: str | int) -> None:
-    company_dir = cache_root() / str(company_id)
+    company_dir = _company_dir(company_id)
     if company_dir.exists():
         for f in company_dir.glob("*.json"):
-            f.unlink()
+            f.unlink(missing_ok=True)
 
 
 def cached(resource: str, ttl: timedelta = timedelta(hours=24)):

@@ -10,7 +10,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 
 > ⚠️ **Unofficial integration.** Not affiliated with, endorsed by, or sponsored by TeamSystem S.p.A., owner of the FattureInCloud trademark. The trademark is used here for descriptive purposes only.
 
-## Features (50 tools)
+## Features (52 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -21,9 +21,11 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `get_company_info` | Connected company info |
 | `create_client` | Create a new client |
 | `update_client` | Update an existing client |
-| `create_invoice` | Create a draft invoice (optional `revenue_center`) |
+| `create_invoice` | Create a draft invoice: per-line `vat_id`, negative credit lines, optional `language`, `subject`, `e_invoice`, `revenue_center`, and `expected_net`/`expected_gross` that refuse a wrong total before posting |
+| `find_billed_cards` | Read-only: which ClickUp cards a client's documents already carry, its credit lines, and the year's last invoice number and date |
+| `verify_invoice` | Read-only: compare a document on FIC with the intended lines and totals |
 | `create_self_own_invoice` | Create a draft autofattura propria (`self_own_invoice`); `client_id` points to the company's own registry entry (needed for its VAT / tax code). Scope `issued_documents.self_invoices` |
-| `create_self_supplier_invoice` | Create a supplier self-invoice with explicit `TD17`/`TD18`/`TD19`, `DatiFattureCollegate`, and supplier tax regime. Scope `issued_documents.self_invoices` |
+| `create_self_supplier_invoice` | Create a supplier self-invoice for a `supplier_id` (supplier registry, e.g. foreign suppliers) or a `client_id`, with explicit `TD17`/`TD18`/`TD19`, `DatiFattureCollegate`, and supplier tax regime. Scope `issued_documents.self_invoices` |
 | `create_credit_note` | Create a draft credit note (optional `revenue_center`) |
 | `create_proforma` | Create a draft proforma (optional `revenue_center`) |
 | `convert_proforma_to_invoice` | Convert a proforma into a draft electronic invoice (optional `revenue_center`) |
@@ -81,16 +83,20 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
 Step-by-step guide for both platforms, token scopes, updating, revoking access
 and troubleshooting: [`docs/INSTALL_LOCAL.md`](docs/INSTALL_LOCAL.md).
 
-> The MCPB bundle (Option 1) and the PyPI package (Option 2) are published
-> upstream and may not include the tools of this fork.
+> The PyPI package (Option 2) is published upstream and may not include the
+> tools of this fork.
 
-### Option 1 — Claude Desktop (MCPB bundle, upstream)
+### Option 1 — Claude Desktop extension (MCPB bundle, Windows and macOS)
 
-1. Download the latest `fattureincloud.mcpb` from the [GitHub Releases page](https://github.com/aringad/fattureincloud-mcp/releases/latest).
-2. Drag the `.mcpb` file onto Claude Desktop, or use **Settings → Extensions → Install from file**.
+1. Build `dist/fattureincloud.mcpb` with `./scripts/build.sh`, or take the file
+   from whoever maintains your install. Upstream's release does not include this fork's tools.
+2. Double-click the `.mcpb` file, or use **Settings → Extensions → Advanced settings → Install Extension…**.
 3. When prompted, fill in your FattureInCloud API token, company ID, and (optional) sender email.
 
-That's it — no Python setup, no virtualenv.
+No Python setup: the bundle uses the MCPB uv runtime, so Claude Desktop fetches
+Python 3.12 and the locked dependencies on first start, on Windows, macOS and
+Linux alike. Full guide, Windows specifics and troubleshooting:
+[`docs/INSTALL_MCPB.md`](docs/INSTALL_MCPB.md).
 
 ### Option 2 — Manual install via PyPI
 

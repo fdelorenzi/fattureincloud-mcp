@@ -1,5 +1,5 @@
 {
-  "manifest_version": "0.3",
+  "manifest_version": "0.4",
   "name": "fattureincloud",
   "display_name": "FattureInCloud",
   "version": "2.0.0",
@@ -31,13 +31,12 @@
   ],
 
   "server": {
-    "type": "python",
+    "type": "uv",
     "entry_point": "server.py",
     "mcp_config": {
-      "command": "python3",
-      "args": ["${__dirname}/server.py"],
+      "command": "uv",
+      "args": ["run", "--frozen", "--python", "3.12", "--directory", "${__dirname}", "server.py"],
       "env": {
-        "PYTHONPATH": "${__dirname}/lib",
         "FIC_ACCESS_TOKEN": "${user_config.api_token}",
         "FIC_COMPANY_ID": "${user_config.company_id}",
         "FIC_SENDER_EMAIL": "${user_config.sender_email}"
@@ -77,7 +76,7 @@
     {"name": "update_client", "description": "Update an existing client. Only the fields passed are modified."},
     {"name": "create_invoice", "description": "Create a draft invoice with automatic SDI code lookup. Optional revenue_center."},
     {"name": "create_self_own_invoice", "description": "Create a draft autofattura propria (self_own_invoice). client_id must point to the company's own registry entry, which supplies the VAT / tax code the e-invoice requires. Requires the issued_documents.self_invoices OAuth scope."},
-    {"name": "create_self_supplier_invoice", "description": "Create a supplier self-invoice draft with explicit TD17/TD18/TD19, DatiFattureCollegate and supplier tax regime XML data. Requires the issued_documents.self_invoices OAuth scope."},
+    {"name": "create_self_supplier_invoice", "description": "Create a supplier self-invoice draft for a supplier_id (supplier registry) or client_id, with explicit TD17/TD18/TD19, DatiFattureCollegate and supplier tax regime XML data. Requires the issued_documents.self_invoices OAuth scope."},
     {"name": "create_credit_note", "description": "Create a draft credit note. Positive amounts in input, negated automatically. Optional revenue_center."},
     {"name": "create_proforma", "description": "Create a draft proforma (cannot be sent to SDI). Optional revenue_center."},
     {"name": "convert_proforma_to_invoice", "description": "Convert a proforma into a draft electronic invoice. By default the source proforma is deleted (set keep_proforma=true to retain it)."},
@@ -89,6 +88,8 @@
     {"name": "send_email", "description": "Send a courtesy copy of a document by email. Requires the FIC_SENDER_EMAIL env var."},
     {"name": "list_received_documents", "description": "List received (supplier) documents — expenses or received credit notes — for a year, with optional month and free-text query."},
     {"name": "get_situation", "description": "Yearly financial dashboard: net revenue (invoices minus credit notes), collected, outstanding, costs, margin. Optional client filter."},
+    {"name": "find_billed_cards", "description": "Read-only. Which ClickUp cards a client's invoices and credit notes already carry (the 'ClickUp: <id>' line tag), plus the client's credit lines and the year's last invoice number and date. Always live."},
+    {"name": "verify_invoice", "description": "Read-only. Re-read a document from FIC and compare it line by line with what was meant to be issued. Returns ok and every difference."},
     {"name": "check_numeration", "description": "Verify invoice numbering continuity for a given year. Reports gaps."},
     {"name": "list_cost_centers", "description": "List configured cost AND revenue centers (deduplicated union of the two FIC API endpoints, matching the 'Analisi centri c/r' view in FattureInCloud's UI). Validation on issued document mutations matches the input against revenue_centers only; validation on received document mutations matches against cost_centers only."},
     {"name": "list_payment_accounts", "description": "List the configured payment accounts (banks, cash, virtual accounts such as Wise EUR/USD/GBP) with id, name, iban, type. Use the id as payment_account_id in register_payment."},

@@ -2,46 +2,40 @@
 # Build the MCPB bundle for Claude Desktop one-click install.
 # Usage: ./scripts/build.sh
 #
-# Bundle ships pre-built lib/ with Python 3.12 wheels. Claude Desktop on macOS
-# resolves `python3` (from its spawn PATH) to /usr/local/opt/python@3.12/bin/python3,
-# so building lib/ with the same Python version avoids native-extension ABI
-# mismatches (e.g. pydantic_core._pydantic_core).
+# The bundle uses the MCPB "uv" runtime (manifest_version 0.4): it ships only
+# source + pyproject.toml + uv.lock, and Claude Desktop runs it with uv, which
+# fetches Python 3.12 and the locked dependencies on the user's machine. One
+# bundle therefore works on macOS, Windows and Linux (no vendored native wheels).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-if ! command -v mcpb >/dev/null 2>&1; then
-  echo "ERROR: 'mcpb' CLI not found. Install with:" >&2
-  echo "  npm install -g @anthropic-ai/mcpb" >&2
-  exit 1
+if command -v mcpb >/dev/null 2>&1; then
+  MCPB=(mcpb)
+else
+  MCPB=(npx -y @anthropic-ai/mcpb@2.1.2)
 fi
 
-# Pick the Python interpreter Claude Desktop will use.
-# Order: explicit override > python3.12 in PATH > /usr/local/opt/python@3.12 > fallback python3.
-BUILD_PYTHON="${BUILD_PYTHON:-}"
-if [[ -z "$BUILD_PYTHON" ]]; then
-  if command -v python3.12 >/dev/null 2>&1; then
-    BUILD_PYTHON=$(command -v python3.12)
-  elif [[ -x /usr/local/opt/python@3.12/bin/python3.12 ]]; then
-    BUILD_PYTHON=/usr/local/opt/python@3.12/bin/python3.12
-  else
-    BUILD_PYTHON=$(command -v python3)
-    echo "WARNING: python3.12 not found, falling back to $BUILD_PYTHON ($("$BUILD_PYTHON" --version))." >&2
-    echo "         Claude Desktop may pick a different Python, causing ABI mismatches." >&2
-  fi
-fi
-
-echo "==> Build Python: $BUILD_PYTHON ($("$BUILD_PYTHON" --version 2>&1))"
+echo "==> Checking uv.lock is in sync with pyproject.toml"
+uv lock --check
 
 echo "==> Cleaning previous build artifacts"
 rm -rf lib/ dist/
-mkdir -p lib dist
+mkdir -p dist
 
-echo "==> Installing runtime dependencies into lib/"
-"$BUILD_PYTHON" -m pip install --target lib --quiet --no-cache-dir -r requirements.txt
+echo "==> Validating manifest"
+"${MCPB[@]}" validate manifest.json
+
+echo "==> Staging bundle contents"
+# Pack from a staged copy so the bundle's README.md is the end-user guide,
+# without touching the repo README (pyproject's readme needs a README.md there).
+STAGE=dist/stage   # dist/ is in .mcpbignore, so rsync never copies the stage into itself
+rsync -a --exclude-from=.mcpbignore ./ "$STAGE/"
+cp docs/MCPB_README.md "$STAGE/README.md"
 
 echo "==> Packing MCPB"
-mcpb pack . dist/fattureincloud.mcpb
+"${MCPB[@]}" pack "$STAGE" dist/fattureincloud.mcpb
+rm -rf "$STAGE"
 
 echo
 echo "==> Bundle ready"

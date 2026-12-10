@@ -1,0 +1,21 @@
+# Never send secrets or local state to the build context.
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+.testenv
+.claude
+.git
+.venv
+venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+tests
+docs
+scripts
+lib
+run.sh
+*.egg-info
+*.md
+icon.png
