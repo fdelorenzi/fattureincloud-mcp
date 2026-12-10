@@ -149,3 +149,178 @@ def test_delete_received_document_attachment_api_error(server_module):
             "document_id": 999,
         })
     assert result["success"] is False
+
+
+# --- upload from a URL (SSRF-guarded) -----------------------------------------
+
+import ipaddress  # noqa: E402
+import socket  # noqa: E402
+
+
+def _addrinfo(*ips):
+    def fake(host, port, *a, **kw):
+        return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))
+                for ip in ips]
+    return fake
+
+
+class _FakeResponse:
+    def __init__(self, status=200, body=b"", headers=None):
+        self.status, self._body, self.headers = status, body, headers or {}
+
+    def stream(self, n):
+        for i in range(0, len(self._body), n):
+            yield self._body[i:i + n]
+
+    def release_conn(self):
+        pass
+
+
+class _FakePool:
+    """Records how each connection was made; serves queued responses."""
+    made = []
+    queue = []
+
+    def __init__(self, host, port, **kw):
+        self.host, self.port, self.kw = host, port, kw
+        _FakePool.made.append(self)
+
+    def urlopen(self, method, target, headers=None, **kw):
+        self.target, self.headers = target, headers
+        return _FakePool.queue.pop(0)
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def fake_pool(server_module, monkeypatch):
+    _FakePool.made, _FakePool.queue = [], []
+    monkeypatch.setattr(server_module.urllib3, "HTTPSConnectionPool", _FakePool)
+    return _FakePool
+
+
+@pytest.mark.parametrize("ip,public", [
+    ("8.8.8.8", True), ("2606:4700:4700::1111", True),
+    ("127.0.0.1", False), ("10.0.0.1", False), ("172.16.0.1", False), ("192.168.1.1", False),
+    ("169.254.169.254", False), ("100.64.0.1", False), ("0.0.0.0", False), ("224.0.0.1", False),
+    ("::1", False), ("fd12::1", False), ("fe80::1", False),
+    ("::ffff:127.0.0.1", False), ("::ffff:169.254.169.254", False),
+    ("64:ff9b::a9fe:a9fe", False), ("2002:7f00:1::1", False),
+])
+def test_only_globally_routable_addresses_are_public(server_module, ip, public):
+    assert server_module._is_public_ip(ipaddress.ip_address(ip)) is public
+
+
+@pytest.mark.parametrize("url", [
+    "http://files.example.com/a.pdf",
+    "https://files.example.com:8443/a.pdf",
+    "https://user:pw@files.example.com/a.pdf",
+    "file:///etc/passwd",
+    "https:///a.pdf",
+])
+def test_fetch_refuses_bad_urls_without_connecting(server_module, fake_pool, monkeypatch, url):
+    monkeypatch.setattr(server_module.socket, "getaddrinfo", _addrinfo("8.8.8.8"))
+    with pytest.raises(ValueError):
+        server_module._fetch_attachment(url)
+    assert fake_pool.made == []
+
+
+@pytest.mark.parametrize("ips", [("10.0.0.5",), ("8.8.8.8", "169.254.169.254"), ("fd12::1",)])
+def test_fetch_refuses_hosts_resolving_to_private_addresses(server_module, fake_pool, monkeypatch, ips):
+    monkeypatch.setattr(server_module.socket, "getaddrinfo", _addrinfo(*ips))
+    with pytest.raises(ValueError, match="non pubblico"):
+        server_module._fetch_attachment("https://files.example.com/a.pdf")
+    assert fake_pool.made == []
+
+
+def test_fetch_connects_to_the_checked_ip_and_verifies_the_hostname(server_module, fake_pool, monkeypatch):
+    monkeypatch.setattr(server_module.socket, "getaddrinfo", _addrinfo("93.184.216.34"))
+    fake_pool.queue = [_FakeResponse(200, b"%PDF-remote")]
+    assert server_module._fetch_attachment("https://files.example.com/x/a.pdf?dl=1") == b"%PDF-remote"
+    pool = fake_pool.made[0]
+    assert (pool.host, pool.port) == ("93.184.216.34", 443)
+    assert pool.kw["server_hostname"] == pool.kw["assert_hostname"] == "files.example.com"
+    assert pool.kw["cert_reqs"] == "CERT_REQUIRED"
+    assert pool.target == "/x/a.pdf?dl=1"
+    assert pool.headers["Host"] == "files.example.com"
+
+
+def test_fetch_rechecks_every_redirect(server_module, fake_pool, monkeypatch):
+    answers = {"files.example.com": "93.184.216.34", "metadata.internal": "169.254.169.254"}
+    monkeypatch.setattr(server_module.socket, "getaddrinfo",
+                        lambda host, port, *a, **kw: _addrinfo(answers[host])(host, port))
+    fake_pool.queue = [_FakeResponse(302, headers={"Location": "https://metadata.internal/latest"})]
+    with pytest.raises(ValueError, match="non pubblico"):
+        server_module._fetch_attachment("https://files.example.com/a.pdf")
+    assert len(fake_pool.made) == 1
+
+
+def test_fetch_follows_a_public_redirect_and_refuses_downgrade(server_module, fake_pool, monkeypatch):
+    monkeypatch.setattr(server_module.socket, "getaddrinfo", _addrinfo("93.184.216.34"))
+    fake_pool.queue = [_FakeResponse(301, headers={"Location": "/real.pdf"}), _FakeResponse(200, b"ok")]
+    assert server_module._fetch_attachment("https://files.example.com/a.pdf") == b"ok"
+    assert fake_pool.made[1].target == "/real.pdf"
+    fake_pool.queue = [_FakeResponse(302, headers={"Location": "http://files.example.com/a.pdf"})]
+    with pytest.raises(ValueError, match="https"):
+        server_module._fetch_attachment("https://files.example.com/a.pdf")
+
+
+def test_fetch_caps_size_and_reports_http_errors(server_module, fake_pool, monkeypatch):
+    server = server_module
+    monkeypatch.setattr(server.socket, "getaddrinfo", _addrinfo("93.184.216.34"))
+    monkeypatch.setattr(server, "ATTACHMENT_MAX_BYTES", 10)
+    fake_pool.queue = [_FakeResponse(200, b"x" * 11)]
+    with pytest.raises(ValueError, match="grande"):
+        server._fetch_attachment("https://files.example.com/a.pdf")
+    fake_pool.queue = [_FakeResponse(200, b"", headers={"Content-Length": "11"})]
+    with pytest.raises(ValueError, match="grande"):
+        server._fetch_attachment("https://files.example.com/a.pdf")
+    fake_pool.queue = [_FakeResponse(404, b"secret page body")]
+    with pytest.raises(ValueError, match="HTTP 404") as exc:
+        server._fetch_attachment("https://files.example.com/a.pdf")
+    assert "secret" not in str(exc.value)
+
+
+def test_upload_from_url_sends_downloaded_bytes(server_module, monkeypatch):
+    server = server_module
+    monkeypatch.setattr(server, "_fetch_attachment", lambda url: b"%PDF-url")
+    with patch.object(server.received_api, "upload_received_document_attachment",
+                      return_value=_upload_response()) as upload:
+        result = _run(server, "upload_received_document_attachment", {
+            "file_url": "https://files.example.com/docs/fattura%2012.pdf"})
+    assert result["success"] is True
+    assert upload.call_args.kwargs["attachment"] == ("fattura 12.pdf", b"%PDF-url")
+
+
+def test_upload_from_url_checks_extension_before_downloading(server_module, monkeypatch):
+    server = server_module
+    fetch = MagicMock()
+    monkeypatch.setattr(server, "_fetch_attachment", fetch)
+    result = _run(server, "upload_received_document_attachment", {
+        "file_url": "https://files.example.com/download?id=1"})
+    assert result["success"] is False and "filename" in result["error"]
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [{}, {"file_path": "/tmp/a.pdf", "file_url": "https://x.example/a.pdf"}])
+def test_upload_needs_exactly_one_source(server_module, args):
+    result = _run(server_module, "upload_received_document_attachment", args)
+    assert result["success"] is False and "esattamente uno" in result["error"]
+
+
+def test_remote_mode_refuses_file_path_but_accepts_file_url(server_module, monkeypatch, tmp_path):
+    server = server_module
+    monkeypatch.setattr(server, "REMOTE_MODE", True)
+    secret = tmp_path / "secret.pdf"
+    secret.write_bytes(b"server-side secret")
+    with patch.object(server.received_api, "upload_received_document_attachment",
+                      return_value=_upload_response()) as upload:
+        refused = _run(server, "upload_received_document_attachment", {"file_path": str(secret)})
+        monkeypatch.setattr(server, "_fetch_attachment", lambda url: b"%PDF-url")
+        accepted = _run(server, "upload_received_document_attachment", {
+            "file_url": "https://files.example.com/a.pdf"})
+    assert refused["success"] is False and "file_url" in refused["error"]
+    assert accepted["success"] is True
+    assert upload.call_count == 1
+    assert upload.call_args.kwargs["attachment"] == ("a.pdf", b"%PDF-url")

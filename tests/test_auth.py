@@ -192,10 +192,11 @@ def test_fic_calls_time_out_instead_of_hanging(server):
     assert elapsed < 10
 
 
-def test_remote_mode_hides_local_file_tools(server):
+def test_remote_mode_lists_upload_tool_for_urls(server):
     server.REMOTE_MODE = True
     names = [t.name for t in asyncio.run(server.list_tools())]
-    assert "upload_received_document_attachment" not in names
+    # listed remotely too: there it accepts only file_url, never file_path
+    assert "upload_received_document_attachment" in names
     assert "get_company_info" in names
 
 

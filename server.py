@@ -12,10 +12,13 @@ import asyncio
 import calendar
 import contextvars
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
+import urllib.parse
 from pathlib import Path
 import time
 import traceback
@@ -23,6 +26,9 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
+
+import certifi
+import urllib3
 
 import fattureincloud_python_sdk as fic
 from fattureincloud_python_sdk.exceptions import ApiException
@@ -81,7 +87,77 @@ SENDER_EMAIL = os.getenv("FIC_SENDER_EMAIL", "")
 EXPOSE_TRACEBACKS = True
 # Set by the HTTP server: hides tools that touch the server's own filesystem.
 REMOTE_MODE = False
-LOCAL_FILESYSTEM_TOOLS = {"upload_received_document_attachment"}
+ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
+ATTACHMENT_FETCH_SECONDS = 60
+ATTACHMENT_MAX_REDIRECTS = 3
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_public_ip(ip) -> bool:
+    """True only for globally routable unicast addresses, IPv4 embedded in IPv6 included."""
+    if ip.version == 6:
+        inner = ip.ipv4_mapped or ip.sixtofour or (ip.teredo[1] if ip.teredo else None)
+        if ip in _NAT64:
+            inner = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if inner is not None:
+            return _is_public_ip(inner)
+    return ip.is_global and not ip.is_multicast
+
+
+def _fetch_attachment(url: str) -> bytes:
+    """Download an https URL for upload to FIC, refusing any non-public target (SSRF).
+
+    Every hop is resolved, every address checked, and the connection goes to the
+    checked address (certificate verified against the hostname), so a DNS answer
+    that changes between check and connect cannot reach an internal host.
+    shortcut: connects directly and ignores HTTPS_PROXY, add proxy support if a deployment needs egress through one.
+    """
+    deadline = time.monotonic() + ATTACHMENT_FETCH_SECONDS
+    for _ in range(ATTACHMENT_MAX_REDIRECTS + 1):
+        parts = urllib.parse.urlsplit(url)
+        try:
+            port = parts.port
+        except ValueError:
+            port = -1
+        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                or parts.password is not None or port not in (None, 443)):
+            raise ValueError("file_url deve essere un URL https:// sulla porta 443, senza credenziali.")
+        host = parts.hostname
+        try:
+            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        except (socket.gaierror, UnicodeError):
+            raise ValueError(f"Host non risolvibile: {host}")
+        ips = [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
+        if not ips or not all(_is_public_ip(ip) for ip in ips):
+            raise ValueError(f"file_url punta a un indirizzo non pubblico: {host}")
+        pool = urllib3.HTTPSConnectionPool(
+            str(ips[0]), 443, server_hostname=host, assert_hostname=host,
+            cert_reqs="CERT_REQUIRED", ca_certs=certifi.where(),
+            timeout=urllib3.Timeout(connect=10, read=30), retries=False, maxsize=1)
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        resp = pool.urlopen("GET", target, headers={"Host": host, "User-Agent": "fattureincloud-mcp"},
+                            redirect=False, preload_content=False, assert_same_host=False)
+        try:
+            if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                url = urllib.parse.urljoin(url, resp.headers["Location"])
+                continue
+            if resp.status != 200:
+                raise ValueError(f"Download di file_url non riuscito: HTTP {resp.status}")
+            declared = resp.headers.get("Content-Length")
+            if declared and declared.isdigit() and int(declared) > ATTACHMENT_MAX_BYTES:
+                raise ValueError("File troppo grande (massimo 20 MiB).")
+            data = bytearray()
+            for chunk in resp.stream(64 * 1024):
+                data += chunk
+                if len(data) > ATTACHMENT_MAX_BYTES:
+                    raise ValueError("File troppo grande (massimo 20 MiB).")
+                if time.monotonic() > deadline:
+                    raise ValueError("Download di file_url troppo lento: interrotto.")
+            return bytes(data)
+        finally:
+            resp.release_conn()
+            pool.close()
+    raise ValueError("Troppi redirect per file_url.")
 # (connect, read) seconds for every FIC call, so a stuck request cannot pin a worker.
 FIC_REQUEST_TIMEOUT = (10, 60)
 
@@ -1142,10 +1218,7 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
 
 @app.list_tools()
 async def list_tools():
-    tools = _all_tools()
-    if REMOTE_MODE:
-        tools = [t for t in tools if t.name not in LOCAL_FILESYSTEM_TOOLS]
-    return tools
+    return _all_tools()
 
 
 def _all_tools():
@@ -1808,15 +1881,15 @@ def _all_tools():
         ),
         Tool(
             name="upload_received_document_attachment",
-            description="Carica un file nell'area allegati FIC e restituisce attachment_token, utilizzabile in create_received_document. Se document_id è presente, associa subito il file a quel documento esistente (sostituendo l'eventuale allegato). Formati: png, jpg, gif, pdf, zip, xls, xlsx, doc, docx. IMPORTANTE: chiedere conferma prima di eseguire.",
+            description="Carica un file (percorso locale o URL https pubblico) nell'area allegati FIC e restituisce attachment_token, utilizzabile in create_received_document. Se document_id è presente, associa subito il file a quel documento esistente (sostituendo l'eventuale allegato). Formati: png, jpg, gif, pdf, zip, xls, xlsx, doc, docx. IMPORTANTE: chiedere conferma prima di eseguire.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "document_id": {"type": "integer", "description": "ID del documento ricevuto a cui associare subito il file (opzionale)"},
-                    "file_path": {"type": "string", "description": "Percorso locale assoluto del file da caricare"},
-                    "filename": {"type": "string", "description": "Nome file da mostrare in FattureInCloud (opzionale; default: nome del file locale)"}
-                },
-                "required": ["file_path"]
+                    "file_path": {"type": "string", "description": "Percorso locale assoluto del file da caricare. Solo server locale; in alternativa a file_url."},
+                    "file_url": {"type": "string", "description": "URL https pubblico da cui scaricare il file (max 20 MiB). In alternativa a file_path; l'unica opzione sul server remoto."},
+                    "filename": {"type": "string", "description": "Nome file da mostrare in FattureInCloud (opzionale; default: nome del file nel percorso o nell'URL)"}
+                }
             },
             annotations=_ann(),
         ),
@@ -2010,12 +2083,6 @@ def _all_tools():
 
 @app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-    if REMOTE_MODE and name in LOCAL_FILESYSTEM_TOOLS:
-        return [TextContent(type="text", text=json.dumps({
-            "success": False,
-            "error": f"'{name}' legge file dal disco del server e non è disponibile "
-                     f"sul server remoto. Usalo con il server locale (stdio)."
-        }, ensure_ascii=False))]
     # The FIC SDK is blocking: run it on a dedicated, bounded pool so one slow call
     # does not stall other clients (or token verification, which uses the default
     # pool). The copied context carries the caller's bound token (see auth.py).
@@ -4057,18 +4124,35 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "upload_received_document_attachment":
             document_id = arguments.get("document_id")
-            file_path = Path(arguments["file_path"]).expanduser()
-            filename = arguments.get("filename") or file_path.name
+            file_url = arguments.get("file_url")
+            if bool(file_url) == bool(arguments.get("file_path")):
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "Indicare esattamente uno tra file_path e file_url."
+                }, ensure_ascii=False))]
+            if REMOTE_MODE and not file_url:
+                return [TextContent(type="text", text=json.dumps({
+                    "success": False,
+                    "error": "file_path legge file dal disco del server e non è disponibile "
+                             "sul server remoto: usa file_url."
+                }, ensure_ascii=False))]
+            if file_url:
+                url_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(file_url).path)).name
+                file_path = None
+                filename = arguments.get("filename") or url_name
+            else:
+                file_path = Path(arguments["file_path"]).expanduser()
+                filename = arguments.get("filename") or file_path.name
             allowed_extensions = {
                 ".png", ".jpg", ".gif", ".pdf", ".zip",
                 ".xls", ".xlsx", ".doc", ".docx",
             }
-            if not file_path.is_absolute():
+            if file_path is not None and not file_path.is_absolute():
                 return [TextContent(type="text", text=json.dumps({
                     "success": False,
                     "error": "file_path deve essere un percorso assoluto."
                 }, ensure_ascii=False))]
-            if not file_path.is_file():
+            if file_path is not None and not file_path.is_file():
                 return [TextContent(type="text", text=json.dumps({
                     "success": False,
                     "error": f"File non trovato o non regolare: {file_path}"
@@ -4078,7 +4162,18 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     "success": False,
                     "error": "Formato allegato non supportato. Formati ammessi: "
                              + ", ".join(sorted(allowed_extensions))
+                             + (". Con file_url indicare filename se l'URL non termina col nome del file." if file_url else "")
                 }, ensure_ascii=False))]
+            if file_url:
+                try:
+                    content = _fetch_attachment(file_url)
+                except (ValueError, urllib3.exceptions.HTTPError, OSError) as exc:
+                    msg = str(exc) if isinstance(exc, ValueError) else f"Download di file_url non riuscito ({type(exc).__name__})."
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False, "error": msg
+                    }, ensure_ascii=False))]
+            else:
+                content = file_path.read_bytes()
 
             try:
                 original = None
@@ -4090,7 +4185,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 upload_response = received_api.upload_received_document_attachment(
                     company_id=COMPANY_ID,
                     filename=filename,
-                    attachment=(filename, file_path.read_bytes()),
+                    attachment=(filename, content),
                 )
                 token = (
                     upload_response.data.attachment_token

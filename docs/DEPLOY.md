@@ -398,6 +398,7 @@ Runner or ECS behind a load balancer all work the same way. The server needs:
 | Request timeout | at least 60 s (FIC calls have a 60 s read timeout) |
 | Instances | 1 (see [§14](#scaling-and-state)); scale-to-zero is fine |
 | Disk | none. Nothing is written except optional cache files under `/tmp`. |
+| Egress | outbound HTTPS to FIC and, for `file_url` attachments, to the public internet |
 | Variables | `FIC_COMPANY_ID`, `MCP_ALLOWED_HOSTS`, `TRUSTED_PROXY_HOPS` |
 | Public URL | HTTPS only |
 
@@ -584,11 +585,30 @@ never the token itself. Tool errors returned to clients contain no stack traces,
 and remote tool errors log only the exception type and HTTP status, not FIC's
 response body.
 
-### Disabled tool
+### Attachments: URL only
 
-`upload_received_document_attachment` reads a file from the server's own disk.
-On a remote server it would let any caller read container files, so remote mode
-hides and refuses it. Upload attachments from the local stdio server instead.
+`upload_received_document_attachment` takes either `file_path` (a file on the
+server's disk) or `file_url`. On a remote server `file_path` would let any caller
+read container files, so remote mode refuses it and accepts only `file_url`.
+
+Because the server downloads `file_url` itself, the download is restricted so it
+cannot be pointed at your infrastructure (SSRF):
+
+- `https://` on port 443 only, no credentials in the URL, at most 3 redirects.
+- The hostname is resolved and **every** address must be public. Loopback,
+  private (10/8, 172.16/12, 192.168/16, IPv6 ULA such as Railway's
+  `*.railway.internal`), link-local (including the cloud metadata address
+  `169.254.169.254`), carrier-grade NAT (100.64/10), multicast and reserved
+  ranges are refused, also when wrapped in IPv6 (IPv4-mapped, 6to4, Teredo, NAT64).
+- The connection goes to the address that was checked, with the TLS certificate
+  verified against the hostname, so a DNS answer that changes between check and
+  connect cannot redirect it. Each redirect is checked again the same way.
+- At most 20 MiB and 60 seconds; the file name must end with an allowed
+  extension (pass `filename` when the URL doesn't).
+- Errors report only the HTTP status, never the downloaded content.
+
+The container therefore needs outbound HTTPS to the internet. The download
+connects directly and does not use `HTTPS_PROXY`.
 
 ### Cache
 
