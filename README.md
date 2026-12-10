@@ -129,6 +129,13 @@ Then add to your MCP client configuration (for Claude Desktop, `~/Library/Applic
 
 Restart your MCP client after editing the config.
 
+### Option 3 — Remote server for a team (Railway, Render, Fly.io, Cloud Run, Docker, Kubernetes…)
+
+`http_server.py` serves the same tools over MCP Streamable HTTP from one shared
+deployment. The server holds no FIC credentials: each person sends their own
+token as `Authorization: Bearer …`. Deployment guide for every platform:
+[`docs/DEPLOY.md`](docs/DEPLOY.md).
+
 ## Configuration
 
 | Env var | Required | Description |
