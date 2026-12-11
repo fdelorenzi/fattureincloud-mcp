@@ -298,7 +298,7 @@ def test_forwarded_for_ignored_when_no_trusted_proxy(http_server):
     assert statuses[-1] == 429
 
 
-def test_local_file_upload_tool_is_not_offered_remotely(mcp_url):
+def test_upload_tool_is_offered_remotely_for_urls(mcp_url):
     async def run():
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN_A}"}) as c:
             async with streamable_http_client(mcp_url, http_client=c) as (read, write, _):
@@ -306,7 +306,7 @@ def test_local_file_upload_tool_is_not_offered_remotely(mcp_url):
                     await session.initialize()
                     return [t.name for t in (await session.list_tools()).tools]
 
-    assert "upload_received_document_attachment" not in asyncio.run(run())
+    assert "upload_received_document_attachment" in asyncio.run(run())
 
 
 def test_local_file_upload_tool_refuses_to_read_server_files(mcp_url, fic, tmp_path):

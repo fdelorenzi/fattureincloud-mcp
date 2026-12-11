@@ -43,7 +43,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `create_received_document` | Create a passive document / expense / received self-invoice (`type=self_invoice`, optional `cost_center`) |
 | `update_received_document` | Update a passive document / expense (partial; recomputes gross) |
 | `delete_received_document` | Delete a passive document / expense (irreversible) |
-| `upload_received_document_attachment` | Upload a local file and return its token; optionally attach it to an existing received document |
+| `upload_received_document_attachment` | Upload a local file or an https URL and return its token; optionally attach it to an existing received document |
 | `delete_received_document_attachment` | Remove an attachment from a received document (irreversible) |
 | `list_suppliers` | List suppliers (anagrafica) with optional filter. Scope `suppliers` |
 | `create_supplier` | Create a new supplier. Scope `suppliers` |
@@ -128,6 +128,13 @@ Then add to your MCP client configuration (for Claude Desktop, `~/Library/Applic
 ```
 
 Restart your MCP client after editing the config.
+
+### Option 3 — Remote server for a team (Railway, Render, Fly.io, Cloud Run, Docker, Kubernetes…)
+
+`http_server.py` serves the same tools over MCP Streamable HTTP from one shared
+deployment. The server holds no FIC credentials: each person sends their own
+token as `Authorization: Bearer …`. Deployment guide for every platform:
+[`docs/DEPLOY.md`](docs/DEPLOY.md).
 
 ## Configuration
 
