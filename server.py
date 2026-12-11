@@ -135,7 +135,8 @@ def _fetch_attachment(url: str) -> bytes:
             cert_reqs="CERT_REQUIRED", ca_certs=certifi.where(),
             timeout=urllib3.Timeout(connect=10, read=30), retries=False, maxsize=1)
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        resp = pool.urlopen("GET", target, headers={"Host": host, "User-Agent": "fattureincloud-mcp"},
+        resp = pool.urlopen("GET", target, headers={"Host": host, "User-Agent": "fattureincloud-mcp",
+                                                    "Accept-Encoding": "identity"},
                             redirect=False, preload_content=False, assert_same_host=False)
         try:
             if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
@@ -147,7 +148,9 @@ def _fetch_attachment(url: str) -> bytes:
             if declared and declared.isdigit() and int(declared) > ATTACHMENT_MAX_BYTES:
                 raise ValueError("File troppo grande (massimo 20 MiB).")
             data = bytearray()
-            for chunk in resp.stream(64 * 1024):
+            # read1 does one socket read per call (stream() fills 64 KiB first), so a server
+            # dripping bytes still hits the deadline; raw bytes, so no decompression bomb.
+            while chunk := resp.read1(64 * 1024, decode_content=False):
                 data += chunk
                 if len(data) > ATTACHMENT_MAX_BYTES:
                     raise ValueError("File troppo grande (massimo 20 MiB).")

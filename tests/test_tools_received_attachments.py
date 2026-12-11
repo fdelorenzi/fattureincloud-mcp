@@ -168,9 +168,10 @@ class _FakeResponse:
     def __init__(self, status=200, body=b"", headers=None):
         self.status, self._body, self.headers = status, body, headers or {}
 
-    def stream(self, n):
-        for i in range(0, len(self._body), n):
-            yield self._body[i:i + n]
+    def read1(self, n, decode_content=None):
+        assert decode_content is False  # raw bytes: never decompress server data
+        chunk, self._body = self._body[:n], self._body[n:]
+        return chunk
 
     def release_conn(self):
         pass
@@ -280,6 +281,22 @@ def test_fetch_caps_size_and_reports_http_errors(server_module, fake_pool, monke
     with pytest.raises(ValueError, match="HTTP 404") as exc:
         server._fetch_attachment("https://files.example.com/a.pdf")
     assert "secret" not in str(exc.value)
+
+
+def test_fetch_stops_a_server_dripping_bytes_at_the_deadline(server_module, fake_pool, monkeypatch):
+    server = server_module
+    monkeypatch.setattr(server.socket, "getaddrinfo", _addrinfo("93.184.216.34"))
+    clock = iter(range(0, 10_000, 7))  # each read takes 7 "seconds"
+    monkeypatch.setattr(server.time, "monotonic", lambda: next(clock))
+
+    class Drip(_FakeResponse):
+        def read1(self, n, decode_content=None):
+            return b"x"  # one byte per read, forever
+
+    fake_pool.queue = [Drip(200)]
+    with pytest.raises(ValueError, match="lento"):
+        server._fetch_attachment("https://files.example.com/a.pdf")
+    assert fake_pool.made[0].headers["Accept-Encoding"] == "identity"
 
 
 def test_upload_from_url_sends_downloaded_bytes(server_module, monkeypatch):
