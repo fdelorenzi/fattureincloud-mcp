@@ -32,6 +32,14 @@ def _doc_response(doc):
     return response
 
 
+def _reads(doc, captured, request_key):
+    """GET side effect: the document as stored after the last captured modify."""
+    def _get(**_):
+        sent = (captured.get(request_key) or {}).get("data") or {}
+        return _doc_response({**doc, **({"payments_list": sent["payments_list"]} if "payments_list" in sent else {})})
+    return _get
+
+
 def _run(server, arguments):
     output = asyncio.run(server.call_tool("edit_payment", arguments))
     return json.loads(output[0].text)
@@ -69,7 +77,8 @@ def test_changes_existing_paid_date_without_creating_a_payment(server_module):
         return _doc_response(RECEIVED_DOC)
 
     with patch.object(
-        server.received_api, "get_received_document", return_value=_doc_response(RECEIVED_DOC)
+        server.received_api, "get_received_document",
+        side_effect=_reads(RECEIVED_DOC, captured, "modify_received_document_request"),
     ), patch.object(
         server.received_api, "modify_received_document", side_effect=_modify
     ) as modify:
@@ -92,10 +101,9 @@ def test_changes_existing_paid_date_without_creating_a_payment(server_module):
 
 
 @pytest.mark.parametrize("arguments", [
-    {"document_id": 4242, "paid_date": "2099-02-25"},
     {"document_id": 4242, "payment_id": 9001},
 ])
-def test_requires_payment_id_and_at_least_one_change(server_module, arguments):
+def test_requires_at_least_one_change(server_module, arguments):
     server = server_module
     with patch.object(server.received_api, "get_received_document") as get_document, \
          patch.object(server.received_api, "modify_received_document") as modify:
@@ -183,7 +191,8 @@ def test_issued_document_uses_issued_endpoint_and_preserves_e_invoice_data(serve
         return _doc_response(issued_doc)
 
     with patch.object(
-        server.issued_api, "get_issued_document", return_value=_doc_response(issued_doc)
+        server.issued_api, "get_issued_document",
+        side_effect=_reads(issued_doc, captured, "modify_issued_document_request"),
     ), patch.object(
         server.issued_api, "modify_issued_document", side_effect=_modify
     ), patch.object(server.received_api, "modify_received_document") as modify_received:
@@ -223,7 +232,8 @@ def test_received_payment_can_change_account_and_date_together(server_module):
     with patch.object(
         server.info_api, "list_payment_accounts", return_value=account_response
     ), patch.object(
-        server.received_api, "get_received_document", return_value=_doc_response(RECEIVED_DOC)
+        server.received_api, "get_received_document",
+        side_effect=_reads(RECEIVED_DOC, captured, "modify_received_document_request"),
     ), patch.object(
         server.received_api, "modify_received_document", side_effect=_modify
     ):
@@ -269,7 +279,8 @@ def test_issued_payment_can_change_only_account(server_module):
     with patch.object(
         server.info_api, "list_payment_accounts", return_value=account_response
     ), patch.object(
-        server.issued_api, "get_issued_document", return_value=_doc_response(issued_doc)
+        server.issued_api, "get_issued_document",
+        side_effect=_reads(issued_doc, captured, "modify_issued_document_request"),
     ), patch.object(
         server.issued_api, "modify_issued_document", side_effect=_modify
     ):
@@ -313,7 +324,8 @@ def test_issued_paid_payment_can_change_status_and_clears_settlement_fields(
         return _doc_response(issued_doc)
 
     with patch.object(
-        server.issued_api, "get_issued_document", return_value=_doc_response(issued_doc)
+        server.issued_api, "get_issued_document",
+        side_effect=_reads(issued_doc, captured, "modify_issued_document_request"),
     ), patch.object(
         server.issued_api, "modify_issued_document", side_effect=_modify
     ):
@@ -343,19 +355,39 @@ def test_issued_paid_payment_can_change_status_and_clears_settlement_fields(
     assert line["ei_raw"] == {"mock": "metadata"}
 
 
-def test_received_payment_rejects_reversed_status(server_module):
-    server = server_module
-    with patch.object(server.received_api, "get_received_document") as get_document:
-        result = _run(server, {
-            "document_id": 4242,
-            "payment_id": 9001,
-            "status": "reversed",
-        })
+def _received_store(server, *, ignore_status=False):
+    state = {"id": 4242, "type": "expense", "payments_list": [{
+        "id": 9001, "amount": 2885.99, "due_date": "2026-01-16", "paid_date": "2026-01-16",
+        "status": "paid", "payment_account": {"id": 1}}]}
 
+    def _modify(**kwargs):
+        if not ignore_status:
+            state["payments_list"] = kwargs["modify_received_document_request"]["data"]["payments_list"]
+        return _obj(dict(state))
+
+    def _obj(d):
+        resp = MagicMock()
+        resp.data.to_dict.return_value = d
+        return resp
+
+    return (patch.object(server.received_api, "get_received_document", side_effect=lambda **_: _obj(dict(state))),
+            patch.object(server.received_api, "modify_received_document", side_effect=_modify))
+
+
+def test_received_payment_can_be_reversed(server_module):
+    get, modify = _received_store(server_module)
+    with get, modify:
+        result = _run(server_module, {"document_id": 4242, "payment_id": 9001, "status": "reversed"})
+    assert result["success"] is True, result
+
+
+def test_received_reversed_fails_if_fic_does_not_keep_it(server_module):
+    get, modify = _received_store(server_module, ignore_status=True)
+    with get, modify:
+        result = _run(server_module, {"document_id": 4242, "payment_id": 9001, "status": "reversed"})
     assert result["success"] is False
-    assert "reversed" in result["error"]
-    assert "issued" in result["error"]
-    get_document.assert_not_called()
+    assert "risulta paid invece di reversed" in result["error"]
+    assert result["changed"][0]["payment_id"] == 9001
 
 
 def test_reversed_preview_warns_that_credit_note_is_separate(server_module):
@@ -404,7 +436,8 @@ def test_unpaid_payment_can_be_marked_paid_with_date_and_account(server_module):
     with patch.object(
         server.info_api, "list_payment_accounts", return_value=account_response
     ), patch.object(
-        server.received_api, "get_received_document", return_value=_doc_response(RECEIVED_DOC)
+        server.received_api, "get_received_document",
+        side_effect=_reads(RECEIVED_DOC, captured, "modify_received_document_request"),
     ), patch.object(
         server.received_api, "modify_received_document", side_effect=_modify
     ):
@@ -460,3 +493,20 @@ def test_rejects_incoherent_status_arguments_before_api_calls(
         get_document.assert_called_once()
     else:
         get_document.assert_not_called()
+
+
+def test_single_installment_is_picked_without_payment_id(server_module):
+    get, modify = _received_store(server_module)
+    with get, modify:
+        result = _run(server_module, {"document_id": 4242, "status": "reversed"})
+    assert result["success"] is True, result
+    assert result["changed"][0]["payment_id"] == 9001
+
+
+def test_payment_id_required_with_several_installments(server_module):
+    doc = {"id": 4242, "type": "expense", "payments_list": [{"id": 1, "amount": 1}, {"id": 2, "amount": 1}]}
+    with patch.object(server_module.received_api, "get_received_document", return_value=_doc_response(doc)), \
+         patch.object(server_module.received_api, "modify_received_document") as modify:
+        result = _run(server_module, {"document_id": 4242, "status": "reversed"})
+    assert result["success"] is False and "2 rate" in result["error"]
+    modify.assert_not_called()

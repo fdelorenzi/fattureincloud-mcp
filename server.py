@@ -45,7 +45,8 @@ from fattureincloud_python_sdk.api.receipts_api import ReceiptsApi
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent, ToolAnnotations
+from mcp.types import CallToolResult, Tool, TextContent, ToolAnnotations
+import jsonschema
 
 import auth
 import cache
@@ -523,12 +524,77 @@ def _repoint_payments(orig_payments, *, to_account_id, from_account_id=None, pay
     return lines, changed
 
 
+# FIC answers 422 "The number field is required" to a modify without the number, and the
+# SDK fills its model defaults (type=invoice, show_totals=all) into every modify body: an
+# omitted type turned autofatture and credit notes into invoices. Resend the document's own.
+KEPT_ON_MODIFY = ("number", "numeration", "type", "show_totals", "e_invoice", "ei_raw")
+
+
 def _keep_number(data, doc):
-    """FIC answers 422 "The number field is required" to an issued-document modify without it."""
-    for key in ("number", "numeration"):
+    sent_to_sdi = doc.get("ei_status") not in (None, "not_sent")
+    for key in KEPT_ON_MODIFY:
+        # A sent e-invoice's XML is final: leave its e-invoice fields alone.
+        if sent_to_sdi and key in ("e_invoice", "ei_raw"):
+            continue
         if key not in data and doc.get(key) is not None:
             data[key] = doc[key]
     return data
+
+
+def _read_back(get_fn, document_id):
+    """Re-read a document just written; a failed read must not look like a failed write."""
+    try:
+        return _list_page(get_fn, company_id=COMPANY_ID, document_id=document_id,
+                          fieldset="detailed").data.to_dict()
+    except Exception as exc:
+        raise RuntimeError(
+            f"Modifica SCRITTA sul documento {document_id}, ma la rilettura di verifica è fallita "
+            f"({type(exc).__name__} {getattr(exc, 'status', '') or ''}). NON ripetere l'operazione: "
+            "controllare il documento con get_invoice / get_received_document.") from None
+
+
+def _modify_issued(document_id, data, orig):
+    """Modify an issued document, then re-read it and fail if its type changed.
+
+    Returns ``(modify_response, document_as_read_back)``."""
+    response = issued_api.modify_issued_document(
+        company_id=COMPANY_ID, document_id=document_id,
+        modify_issued_document_request={"data": _keep_number(dict(data), orig)})
+    after = _read_back(issued_api.get_issued_document, document_id)
+    _check_type_kept(document_id, orig, after)
+    return response, after
+
+
+def _modify_received(document_id, data, orig):
+    """Received-document twin of ``_modify_issued``: the SDK defaults type to expense."""
+    data = dict(data)
+    if orig.get("type") is not None:
+        data.setdefault("type", orig["type"])
+    response = received_api.modify_received_document(
+        company_id=COMPANY_ID, document_id=document_id,
+        modify_received_document_request={"data": data})
+    after = _read_back(received_api.get_received_document, document_id)
+    _check_type_kept(document_id, orig, after)
+    return response, after
+
+
+def _check_type_kept(document_id, orig, after):
+    before_type, after_type = (getattr(t, "value", t) for t in (orig.get("type"), after.get("type")))
+    if after_type != before_type:
+        raise RuntimeError(
+            f"ATTENZIONE: la modifica è stata scritta ma il documento {document_id} ora è di tipo "
+            f"{after_type} invece di {before_type}. Ripristinarlo in Fatture in Cloud prima di continuare.")
+
+
+DETECTION_FIELDS = ("debt_vat_detect", "revenue_detect")
+
+
+def _detections(arguments, doc):
+    """The document's extra_data with the Rilevazioni flags passed in arguments, or None."""
+    if not any(k in arguments for k in DETECTION_FIELDS):
+        return None
+    return {**{k: v for k, v in (doc.get("extra_data") or {}).items() if v is not None},
+            **{k: arguments[k] for k in DETECTION_FIELDS if k in arguments}}
 
 
 def _edit_registered_payment(
@@ -1055,7 +1121,8 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
                           language=None, subject=None, e_invoice=True,
                           expected_net=None, expected_gross=None, ei_code=None,
                           supplier_id=None, numeration=None, number=None,
-                          payment_status=None, debt_vat_detect=None):
+                          payment_status=None, debt_vat_detect=None,
+                          revenue_detect=None):
     # Every issued document — autofatture proprie included — needs a recipient
     # entity carrying valid fiscal data (vat_number / tax_code), otherwise the
     # e-invoice is rejected by SDI. For an "autofattura propria" the recipient is
@@ -1147,8 +1214,10 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
             "payment_terms": {"days": payment_days, "type": "standard"}
         }]
     }
-    if debt_vat_detect is not None:
-        body_data["extra_data"] = {"debt_vat_detect": debt_vat_detect}
+    extra_data = {k: v for k, v in (("debt_vat_detect", debt_vat_detect),
+                                    ("revenue_detect", revenue_detect)) if v is not None}
+    if extra_data:
+        body_data["extra_data"] = extra_data
 
     if language:
         body_data["language"] = {"code": language, "name": LANGUAGES[language]}
@@ -1513,7 +1582,8 @@ def _all_tools():
                     "numeration": {"type": "string", "description": "Serie di numerazione FIC (es. \"/AF\"; \"\" = serie predefinita). Se omessa ed esistono serie con nome per l'anno, la creazione è rifiutata e le serie vengono elencate con il prossimo numero."},
                     "number": {"type": "integer", "minimum": 1, "description": "Numero nella serie (default: prossimo numero assegnato da FIC)"},
                     "payment_status": {"type": "string", "enum": ["not_paid", "reversed"], "description": "Stato della rata: reversed = stornato (opzionale; se omesso: not_paid)"},
-                    "debt_vat_detect": {"type": "boolean", "description": "Rilevazioni → \"Rileva IVA a debito\" (opzionale; se omesso non viene impostato)"}
+                    "debt_vat_detect": {"type": "boolean", "description": "Rilevazioni → \"Rileva IVA a debito\" (default: true)"},
+                    "revenue_detect": {"type": "boolean", "description": "Rilevazioni → \"Rileva ricavo\" (default: false: l'autofattura rileva solo l'IVA a debito, il costo è già nella fattura del fornitore)"}
                 },
                 "required": ["items", "e_invoice_type", "related_documents"]
             },
@@ -1571,7 +1641,7 @@ def _all_tools():
         ),
         Tool(
             name="update_document",
-            description="Modifica parziale di un documento non bloccato e non ancora inviato allo SDI (fattura, NDC, proforma, autofattura). Permette anche di cambiare numero e serie di numerazione. Passa solo i campi da aggiornare. Le righe richiedono vat_id oppure un vat_rate non ambiguo. I pagamenti pagati sono preservati e una modifica che renderebbe incoerente il loro totale viene rifiutata. Usa preview=true per calcolare la richiesta senza scrivere. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire (preview escluso).",
+            description="Modifica parziale di un documento non bloccato e non ancora inviato allo SDI (fattura, NDC, proforma, autofattura). Permette anche di cambiare numero e serie di numerazione. Passa solo i campi da aggiornare. Le righe richiedono vat_id oppure un vat_rate non ambiguo. I pagamenti pagati sono preservati e una modifica che renderebbe incoerente il loro totale viene rifiutata. Usa preview=true per calcolare la richiesta senza scrivere. Se si passano solo debt_vat_detect/revenue_detect, cambia solo le Rilevazioni (righe e pagamenti intatti) ed è ammesso anche su documenti già inviati allo SDI. IMPORTANTE: Chiedere sempre conferma all'utente prima di eseguire (preview escluso).",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1588,7 +1658,8 @@ def _all_tools():
                     "revenue_center": {"type": "string", "description": "Centro di ricavo (opzionale, mantiene quello esistente se non passato)"},
                     "number": {"type": "integer", "minimum": 1, "description": "Nuovo numero del documento (opzionale)"},
                     "numeration": {"type": "string", "description": "Nuova serie di numerazione, es. \"/AF\" (\"\" = predefinita; opzionale)"},
-                    "debt_vat_detect": {"type": "boolean", "description": "Rilevazioni → \"Rileva IVA a debito\" (opzionale; se omesso non viene impostato)"}
+                    "debt_vat_detect": {"type": "boolean", "description": "Rilevazioni → \"Rileva IVA a debito\" (opzionale; se omesso non viene impostato)"},
+                    "revenue_detect": {"type": "boolean", "description": "Rilevazioni → \"Rileva ricavo\" (opzionale; se omesso non viene impostato). Su un'autofattura va false."}
                     ,"preview": {"type": "boolean", "description": "Calcola e mostra la modifica senza scrivere (default: false)"}
                 },
                 "required": ["document_id"]
@@ -1755,19 +1826,19 @@ def _all_tools():
         ),
         Tool(
             name="edit_payment",
-            description="Modifica una rata senza crearne una nuova. Seleziona tramite payment_id e consente di correggere paid_date/payment_account_id o cambiare status: paid e not_paid per documenti ricevuti; paid, not_paid e reversed per documenti emessi. Passando a not_paid/reversed rimuove data e conto; passando a paid richiede entrambi. ATTENZIONE: reversed modifica solo lo stato della rata e NON crea né sostituisce una nota di credito, che va emessa separatamente. Preserva importo e tutte le altre rate. Usa preview=true per verificare senza scrivere. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma prima dell'esecuzione (preview escluso).",
+            description="Modifica una rata senza crearne una nuova. Seleziona tramite payment_id e consente di correggere paid_date/payment_account_id o cambiare status (paid, not_paid, reversed = stornato) su documenti emessi e ricevuti. Dopo la scrittura rilegge il documento e fallisce se lo stato della rata non è quello richiesto. Passando a not_paid/reversed rimuove data e conto; passando a paid richiede entrambi. ATTENZIONE: reversed modifica solo lo stato della rata e NON crea né sostituisce una nota di credito, che va emessa separatamente. Preserva importo e tutte le altre rate. Usa preview=true per verificare senza scrivere. IMPORTANTE: scrive sui dati contabili reali — chiedere sempre conferma prima dell'esecuzione (preview escluso).",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "document_id": {"type": "integer", "description": "ID del documento"},
-                    "payment_id": {"type": "integer", "description": "ID della rata già pagata da modificare"},
+                    "payment_id": {"type": "integer", "description": "ID della rata da modificare (vedi get_invoice / get_received_document). Facoltativo se il documento ha una sola rata."},
                     "paid_date": {"type": "string", "description": "Nuova data pagamento YYYY-MM-DD (opzionale)"},
                     "payment_account_id": {"type": "integer", "description": "Nuovo conto di pagamento (opzionale; vedi list_payment_accounts)"},
-                    "status": {"type": "string", "enum": ["paid", "not_paid", "reversed"], "description": "Nuovo stato. reversed è ammesso solo per documenti emessi e non sostituisce una nota di credito, che va emessa separatamente."},
+                    "status": {"type": "string", "enum": ["paid", "not_paid", "reversed"], "description": "Nuovo stato. reversed (stornato) non sostituisce una nota di credito, che va emessa separatamente."},
                     "document_type": {"type": "string", "description": "received (default) o issued"},
                     "preview": {"type": "boolean", "description": "Se true, mostra le modifiche senza scrivere. Default false."},
                 },
-                "required": ["document_id", "payment_id"],
+                "required": ["document_id"],
             },
             annotations=_ann(),
         ),
@@ -2084,7 +2155,32 @@ def _all_tools():
     ]
 
 
-@app.call_tool()
+def _coerce_bools(arguments, schema):
+    """Turn "true"/"false" strings into booleans where the schema wants a boolean."""
+    props = schema.get("properties") or {}
+    return {k: (v == "true") if props.get(k, {}).get("type") == "boolean" and v in ("true", "false") else v
+            for k, v in arguments.items()}
+
+
+_TOOLS_BY_NAME = {tool.name: tool for tool in _all_tools()}
+
+
+# Some clients send booleans as the strings "true"/"false": the SDK's own check would
+# reject them, so validate here after coercing.
+@app.call_tool(validate_input=False)
+async def validated_call_tool(name: str, arguments: dict):
+    arguments = arguments or {}
+    tool = _TOOLS_BY_NAME.get(name)
+    if tool:
+        arguments = _coerce_bools(arguments, tool.inputSchema)
+        try:
+            jsonschema.validate(instance=arguments, schema=tool.inputSchema)
+        except jsonschema.ValidationError as e:
+            return CallToolResult(content=[TextContent(type="text", text=f"Input validation error: {e.message}")],
+                                  isError=True)
+    return await call_tool(name, arguments)
+
+
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     # The FIC SDK is blocking: run it on a dedicated, bounded pool so one slow call
     # does not stall other clients (or token verification, which uses the default
@@ -2251,6 +2347,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 "ei_status": d.get("ei_status"),
                 "original_document": d.get("original_document"),
                 "debt_vat_detect": (d.get("extra_data") or {}).get("debt_vat_detect"),
+                "revenue_detect": (d.get("extra_data") or {}).get("revenue_detect"),
             }
             if d.get("rc_center"):
                 result["revenue_center"] = d["rc_center"]
@@ -2566,7 +2663,9 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 numeration=numeration,
                 number=arguments.get("number"),
                 payment_status=arguments.get("payment_status"),
-                debt_vat_detect=arguments.get("debt_vat_detect"),
+                # FIC guidance: the autofattura records only the VAT due, never revenue.
+                debt_vat_detect=arguments.get("debt_vat_detect", True),
+                revenue_detect=arguments.get("revenue_detect", False),
                 payment_days=arguments.get("payment_days", 30),
                 visible_subject=arguments.get("visible_subject", ""),
                 revenue_center=arguments.get("revenue_center"),
@@ -2712,6 +2811,33 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
             )
             orig = orig_resp.data.to_dict()
+
+            if set(arguments) - {"document_id", "preview"} <= set(DETECTION_FIELDS) and _detections(arguments, orig):
+                # Rilevazioni are bookkeeping only, not in the SDI XML: change them alone,
+                # even on a sent document, without resending lines or payments.
+                if orig.get("locked"):
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": "Impossibile modificare: il documento è bloccato in Fatture in Cloud"
+                    }, ensure_ascii=False))]
+                body_data = _keep_number({"extra_data": _detections(arguments, orig)}, orig)
+                before = {k: (orig.get("extra_data") or {}).get(k) for k in DETECTION_FIELDS}
+                if not arguments.get("preview", False):
+                    _, saved = _modify_issued(doc_id, body_data, orig)
+                    wrong = {k: (saved.get("extra_data") or {}).get(k) for k in DETECTION_FIELDS
+                             if k in arguments and (saved.get("extra_data") or {}).get(k) != arguments[k]}
+                    if wrong:
+                        return [TextContent(type="text", text=json.dumps({
+                            "success": False, "id": doc_id,
+                            "error": f"Fatture in Cloud non ha salvato le Rilevazioni: rilette {wrong}.",
+                        }, ensure_ascii=False))]
+                return [TextContent(type="text", text=json.dumps({
+                    "success": True, "id": doc_id, "number": orig.get("number"),
+                    "preview": bool(arguments.get("preview", False)),
+                    "before": before,
+                    "after": {k: body_data["extra_data"].get(k) for k in DETECTION_FIELDS},
+                    "message": "Rilevazioni aggiornate." if not arguments.get("preview") else "Anteprima: nessuna modifica effettuata.",
+                }, ensure_ascii=False))]
 
             current_status = orig.get("ei_status")
             if current_status and current_status not in [None, "not_sent"]:
@@ -2878,10 +3004,9 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 if key in arguments:
                     body_data[key] = arguments[key]
             _keep_number(body_data, orig)
-            if "debt_vat_detect" in arguments:
-                body_data["extra_data"] = {
-                    **{k: v for k, v in (orig.get("extra_data") or {}).items() if v is not None},
-                    "debt_vat_detect": arguments["debt_vat_detect"]}
+            detections = _detections(arguments, orig)
+            if detections:
+                body_data["extra_data"] = detections
 
             if arguments.get("preview", False):
                 if calculated_totals is None:
@@ -2900,11 +3025,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     "message": "Anteprima calcolata da Fatture in Cloud. Nessuna modifica effettuata."
                 }, indent=2, ensure_ascii=False, default=str))]
 
-            response = issued_api.modify_issued_document(
-                company_id=COMPANY_ID,
-                document_id=doc_id,
-                modify_issued_document_request={"data": body_data}
-            )
+            response, _ = _modify_issued(doc_id, body_data, orig)
             d = response.data.to_dict()
 
             result = {
@@ -3417,13 +3538,9 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             body = {"data": {"payments_list": new_list}}
             if document_type == "received":
-                upd = received_api.modify_received_document(
-                    company_id=COMPANY_ID, document_id=document_id, modify_received_document_request=body
-                )
+                upd, _ = _modify_received(document_id, body["data"], resp.data.to_dict())
             else:
-                upd = issued_api.modify_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())}
-                )
+                upd, _ = _modify_issued(document_id, body["data"], resp.data.to_dict())
             d = upd.data.to_dict()
             remaining = sum(
                 p.get("amount", 0) or 0
@@ -3519,13 +3636,9 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             body = {"data": {"payments_list": new_list}}
             if document_type == "received":
-                received_api.modify_received_document(
-                    company_id=COMPANY_ID, document_id=document_id, modify_received_document_request=body
-                )
+                _modify_received(document_id, body["data"], resp.data.to_dict())
             else:
-                issued_api.modify_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())}
-                )
+                _modify_issued(document_id, body["data"], resp.data.to_dict())
             return [TextContent(type="text", text=json.dumps({
                 "success": True, "document_id": document_id, "document_type": document_type,
                 "to_payment_account_id": to_account_id,
@@ -3546,10 +3659,6 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 return [TextContent(type="text", text=json.dumps({
                     "success": False, "error": "document_type deve essere 'issued' o 'received'"
                 }, ensure_ascii=False))]
-            if payment_id is None:
-                return [TextContent(type="text", text=json.dumps({
-                    "success": False, "error": "payment_id è obbligatorio.",
-                }, ensure_ascii=False))]
             if paid_date is None and payment_account_id is None and status is None:
                 return [TextContent(type="text", text=json.dumps({
                     "success": False,
@@ -3559,11 +3668,6 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 return [TextContent(type="text", text=json.dumps({
                     "success": False,
                     "error": "status deve essere paid, not_paid o reversed.",
-                }, ensure_ascii=False))]
-            if status == "reversed" and document_type != "issued":
-                return [TextContent(type="text", text=json.dumps({
-                    "success": False,
-                    "error": "Lo stato reversed è ammesso solo con document_type=issued.",
                 }, ensure_ascii=False))]
             if status in ("not_paid", "reversed") and (
                 paid_date is not None or payment_account_id is not None
@@ -3603,6 +3707,13 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
                 )
             orig_payments = resp.data.to_dict().get("payments_list") or []
+            if payment_id is None:
+                if len(orig_payments) != 1:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False,
+                        "error": f"Il documento ha {len(orig_payments)} rate: indicare payment_id.",
+                    }, ensure_ascii=False))]
+                payment_id = orig_payments[0].get("id")
             new_list, changed, edit_error = _edit_registered_payment(
                 orig_payments, payment_id=payment_id, paid_date=paid_date,
                 payment_account_id=payment_account_id, status=status,
@@ -3642,15 +3753,21 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             body = {"data": {"payments_list": new_list}}
             if document_type == "received":
-                received_api.modify_received_document(
-                    company_id=COMPANY_ID, document_id=document_id,
-                    modify_received_document_request=body,
-                )
+                _, saved = _modify_received(document_id, body["data"], resp.data.to_dict())
             else:
-                issued_api.modify_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id,
-                    modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())},
-                )
+                _, saved = _modify_issued(document_id, body["data"], resp.data.to_dict())
+            if status is not None:
+                # reversed on received documents is not in FIC's documented enum: trust the read-back.
+                saved_status = next((_normalize_status(p.get("status"))
+                                     for p in saved.get("payments_list") or [] if p.get("id") == payment_id), None)
+                if saved_status != status:
+                    return [TextContent(type="text", text=json.dumps({
+                        "success": False, "document_id": document_id, "document_type": document_type,
+                        "error": f"Scrittura eseguita, ma rileggendo il documento la rata {payment_id} "
+                                 f"risulta {saved_status} invece di {status}. Dati rimossi dalla rata, "
+                                 "da ripristinare con edit_payment se serve: vedi changed.",
+                        "changed": changed,
+                    }, ensure_ascii=False))]
             result["message"] = f"Modificato/i {len(changed)} pagamento/i."
             return [TextContent(type="text", text=json.dumps(
                 result, indent=2, ensure_ascii=False
@@ -3707,15 +3824,9 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             body = {"data": {"payments_list": new_list}}
             if document_type == "received":
-                received_api.modify_received_document(
-                    company_id=COMPANY_ID, document_id=document_id,
-                    modify_received_document_request=body,
-                )
+                _modify_received(document_id, body["data"], resp.data.to_dict())
             else:
-                issued_api.modify_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id,
-                    modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())},
-                )
+                _modify_issued(document_id, body["data"], resp.data.to_dict())
             result["message"] = f"Pagamento {payment_id} eliminato."
             return [TextContent(type="text", text=json.dumps(
                 result, indent=2, ensure_ascii=False
@@ -3848,15 +3959,9 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             body = {"data": {"payments_list": new_list}}
             if document_type == "received":
-                received_api.modify_received_document(
-                    company_id=COMPANY_ID, document_id=document_id,
-                    modify_received_document_request=body,
-                )
+                _modify_received(document_id, body["data"], resp.data.to_dict())
             else:
-                issued_api.modify_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id,
-                    modify_issued_document_request={"data": _keep_number(dict(body["data"]), resp.data.to_dict())},
-                )
+                _modify_issued(document_id, body["data"], resp.data.to_dict())
             result["message"] = (
                 f"Pagamento {payment_id} sostituito con {len(replacements)} rate "
                 "in una sola modifica del documento."
@@ -3883,6 +3988,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             payments = []
             for p in d.get("payments_list", []) or []:
                 payments.append({
+                    "id": p.get("id"),
                     "amount": p.get("amount"),
                     "due_date": str(p.get("due_date", "")),
                     "status": str(p.get("status", "")).replace("ReceivedDocumentStatus.", ""),
