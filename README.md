@@ -32,7 +32,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `create_credit_note` | Create a draft credit note (optional `revenue_center`) |
 | `create_proforma` | Create a draft proforma (optional `revenue_center`) |
 | `convert_proforma_to_invoice` | Convert a proforma into a draft electronic invoice (optional `revenue_center`) |
-| `update_document` | Partial update of a draft document (optional `revenue_center`) |
+| `update_document` | Partial update of a draft document (optional `revenue_center`); passing only `revenue_detect`/`debt_vat_detect` changes just the Rilevazioni flags, also on documents sent to SDI |
 | `duplicate_invoice` | Duplicate an invoice with a new date (optional `revenue_center`) |
 | `delete_invoice` | Delete a draft document |
 | `send_to_sdi` | Send invoice / credit note to the Italian e-invoice system (SDI) |
@@ -52,7 +52,7 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `list_payment_accounts` | List payment accounts (banks, cash, virtual legs like Wise EUR/USD/GBP) with their `id` |
 | `register_payment` | Mark a document's open installments as paid against a payment account (issued or received; full balance by default, or a single installment via `amount`) |
 | `change_payment_account` | Move registered payments to another payment account, selected by source account or `payment_id` (supports preview) |
-| `edit_payment` | Edit date/account or change status (`paid`/`not_paid`; also `reversed` for issued documents) by `payment_id` (supports preview). `reversed` only changes the installment: issue any credit note separately |
+| `edit_payment` | Edit date/account or change status (`paid`/`not_paid`/`reversed`, issued and received) by `payment_id` (supports preview). `reversed` only changes the installment: issue any credit note separately |
 | `delete_payment` | Delete one payment/installment by `payment_id` from an issued or received document while preserving the remaining schedule (supports preview; destructive) |
 | `replace_payments` | Replace one payment with one or more paid installments in a single document update; validates accounts, dates, and exact total (supports preview) |
 | `list_cashbook_entries` | **Prima Nota / ledger**: chronological cash & bank movements over a date range (kind, in/out, amounts, accounts). Scope `cashbook` |

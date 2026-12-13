@@ -1,5 +1,6 @@
 fattureincloud-python-sdk>=2.1.5
-mcp>=1.0.0
+mcp>=1.28.1
+jsonschema>=4.26.0
 python-dotenv>=1.0.0
 starlette>=0.40
 uvicorn>=0.30

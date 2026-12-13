@@ -6,6 +6,7 @@ list tools forward the self-invoice `type` to the SDK.
 """
 
 import asyncio
+import contextlib
 import importlib
 import json
 import sys
@@ -583,16 +584,18 @@ def _create_self(server, **extra):
     return captured["create_issued_document_request"]["data"]
 
 
-def test_create_self_supplier_invoice_sets_reversed_installment_and_debt_vat(server_module):
-    body = _create_self(server_module, payment_status="reversed", debt_vat_detect=True)
+def test_create_self_supplier_invoice_sets_reversed_installment_and_detections(server_module):
+    body = _create_self(server_module, payment_status="reversed", debt_vat_detect=False,
+                        revenue_detect=True)
     assert body["payments_list"][0]["status"] == "reversed"
-    assert body["extra_data"] == {"debt_vat_detect": True}
+    assert body["extra_data"] == {"debt_vat_detect": False, "revenue_detect": True}
 
 
-def test_create_self_supplier_invoice_leaves_status_and_debt_vat_unset_by_default(server_module):
+def test_create_self_supplier_invoice_records_vat_not_revenue_by_default(server_module):
+    """FIC: the autofattura records only the VAT due, else the dashboard counts it as revenue."""
     body = _create_self(server_module)
     assert body["payments_list"][0]["status"] == "not_paid"
-    assert "extra_data" not in body
+    assert body["extra_data"] == {"debt_vat_detect": True, "revenue_detect": False}
 
 
 def test_create_self_supplier_invoice_installment_matches_fic_rounding(server_module):
@@ -627,17 +630,168 @@ def test_update_document_sets_debt_vat_detect(server_module):
         "extra_data": {"ts_communication": False},
         "ei_status": "not_sent", "locked": False,
     }
-    captured = {}
-
-    def _modify(**kwargs):
-        captured.update(kwargs)
-        return _obj_response(orig)
-
-    with patch.object(server.issued_api, "get_issued_document", return_value=_obj_response(orig)), \
-         patch.object(server.issued_api, "modify_issued_document", side_effect=_modify):
+    with _fake_fic(server, orig) as captured:
         out = asyncio.run(server.call_tool("update_document", {
             "document_id": 500, "debt_vat_detect": True}))
     assert json.loads(out[0].text)["success"] is True, out[0].text
-    body = captured["modify_issued_document_request"]["data"]
-    assert body["extra_data"] == {"ts_communication": False, "debt_vat_detect": True}
-    assert body["payments_list"][0]["status"] == "reversed"
+    body = captured[0]
+    # Only a Rilevazioni flag: lines and payments are not resent, the type is.
+    assert body == {"extra_data": {"ts_communication": False, "debt_vat_detect": True},
+                    "number": 69, "numeration": "/AF", "type": "self_supplier_invoice"}
+
+
+@contextlib.contextmanager
+def _fake_fic(server, doc, *, keep_flags=True, type_after=None):
+    """FIC stand-in: reads return the stored document, modifies merge into it.
+
+    Yields the list of modify bodies sent."""
+    state, sent = dict(doc), []
+
+    def _modify(**kwargs):
+        data = kwargs["modify_issued_document_request"]["data"]
+        sent.append(data)
+        state.update({k: v for k, v in data.items() if keep_flags or k != "extra_data"})
+        if type_after:
+            state["type"] = type_after
+        return _obj_response(dict(state))
+
+    with patch.object(server.issued_api, "get_issued_document", side_effect=lambda **_: _obj_response(dict(state))), \
+         patch.object(server.issued_api, "modify_issued_document", side_effect=_modify):
+        yield sent
+
+
+def _sent_self_invoice():
+    return {
+        "id": 600, "number": 12, "numeration": "/AF", "type": "self_supplier_invoice",
+        "date": "2026-12-09", "entity": {"id": 77, "name": "Foreign Ltd"},
+        "items_list": [{"name": "Servizi", "qty": 1, "net_price": 100, "vat": {"id": 1, "value": 22}}],
+        "payments_list": [{"id": 9002, "amount": 122, "due_date": "2027-01-08", "status": "reversed"}],
+        "extra_data": {"ts_communication": False, "debt_vat_detect": True, "revenue_detect": True},
+        "ei_status": "sent", "locked": False,
+    }
+
+
+def test_update_document_changes_only_detections_even_after_sdi(server_module):
+    server = server_module
+    doc = {**_sent_self_invoice(), "e_invoice": True, "ei_raw": {"FatturaElettronicaBody": {"DatiGenerali": {
+        "DatiGeneraliDocumento": {"TipoDocumento": "TD17"}}}}}
+    with _fake_fic(server, doc) as sent:
+        out = asyncio.run(server.call_tool("update_document", {
+            "document_id": 600, "revenue_detect": False}))
+    result = json.loads(out[0].text)
+    assert result["success"] is True, result
+    assert result["before"]["revenue_detect"] is True and result["after"]["revenue_detect"] is False
+    assert sent == [{
+        "extra_data": {"ts_communication": False, "debt_vat_detect": True, "revenue_detect": False},
+        "number": 12, "numeration": "/AF", "type": "self_supplier_invoice"}]
+
+
+def test_modify_body_keeps_type_through_the_sdk(server_module):
+    """The SDK model defaults type to invoice: an autofattura became an invoice."""
+    from fattureincloud_python_sdk.models.modify_issued_document_request import ModifyIssuedDocumentRequest
+    body = server_module._keep_number({"extra_data": {"revenue_detect": False}}, _sent_self_invoice())
+    wire = ModifyIssuedDocumentRequest.from_dict({"data": body}).to_dict()["data"]
+    assert str(getattr(wire["type"], "value", wire["type"])) == "self_supplier_invoice"
+
+
+def test_update_document_fails_if_fic_changes_the_type(server_module):
+    with _fake_fic(server_module, _sent_self_invoice(), type_after="invoice"):
+        out = asyncio.run(server_module.call_tool("update_document", {
+            "document_id": 600, "revenue_detect": False}))
+    assert "ora è di tipo invoice invece di self_supplier_invoice" in out[0].text
+
+
+def test_update_document_fails_if_fic_ignores_the_flag(server_module):
+    with _fake_fic(server_module, _sent_self_invoice(), keep_flags=False):
+        out = asyncio.run(server_module.call_tool("update_document", {
+            "document_id": 600, "revenue_detect": False}))
+    result = json.loads(out[0].text)
+    assert result["success"] is False and "non ha salvato" in result["error"]
+
+
+def test_payment_edit_keeps_self_invoice_type(server_module):
+    doc = _sent_self_invoice()
+    with _fake_fic(server_module, doc) as sent:
+        asyncio.run(server_module.call_tool("edit_payment", {
+            "document_id": 600, "document_type": "issued", "payment_id": 9002, "status": "not_paid"}))
+    assert sent and all(body["type"] == "self_supplier_invoice" for body in sent)
+
+
+def test_update_document_detections_preview_writes_nothing(server_module):
+    server = server_module
+    with patch.object(server.issued_api, "get_issued_document", return_value=_obj_response(_sent_self_invoice())), \
+         patch.object(server.issued_api, "modify_issued_document") as modify:
+        out = asyncio.run(server.call_tool("update_document", {
+            "document_id": 600, "revenue_detect": False, "preview": True}))
+    assert json.loads(out[0].text)["after"]["revenue_detect"] is False
+    modify.assert_not_called()
+
+
+def test_update_document_other_fields_still_refused_after_sdi(server_module):
+    server = server_module
+    with patch.object(server.issued_api, "get_issued_document", return_value=_obj_response(_sent_self_invoice())), \
+         patch.object(server.issued_api, "modify_issued_document") as modify:
+        out = asyncio.run(server.call_tool("update_document", {
+            "document_id": 600, "revenue_detect": False, "visible_subject": "x"}))
+    assert json.loads(out[0].text)["success"] is False
+    modify.assert_not_called()
+
+
+def test_string_booleans_are_coerced(server_module):
+    """Some clients send "false" for a boolean: it must reach the tool as False."""
+    server = server_module
+    with patch.object(server.issued_api, "get_issued_document", return_value=_obj_response(_sent_self_invoice())), \
+         patch.object(server.issued_api, "modify_issued_document") as modify:
+        out = asyncio.run(server.validated_call_tool("update_document", {
+            "document_id": 600, "revenue_detect": "false", "preview": "true"}))
+    assert json.loads(out[0].text)["after"]["revenue_detect"] is False
+    modify.assert_not_called()
+    bad = asyncio.run(server.validated_call_tool("update_document", {"document_id": 600, "revenue_detect": "no"}))
+    assert bad.isError and "not of type 'boolean'" in bad.content[0].text
+
+
+def test_received_payment_edit_keeps_self_invoice_type(server_module):
+    """The SDK defaults a received document's type to expense on every modify."""
+    server = server_module
+    state = {"id": 700, "type": "self_invoice", "date": "2026-12-09",
+             "payments_list": [{"id": 9100, "amount": 122, "due_date": "2026-12-09",
+                                "status": "paid", "paid_date": "2026-12-09",
+                                "payment_account": {"id": 5}}]}
+    sent = []
+
+    def _modify(**kwargs):
+        data = kwargs["modify_received_document_request"]["data"]
+        sent.append(data)
+        state["type"] = getattr(data.get("type"), "value", data.get("type")) or "expense"
+        return _obj_response(dict(state))
+
+    with patch.object(server.received_api, "get_received_document", side_effect=lambda **_: _obj_response(dict(state))), \
+         patch.object(server.received_api, "modify_received_document", side_effect=_modify):
+        out = asyncio.run(server.call_tool("edit_payment", {
+            "document_id": 700, "document_type": "received", "payment_id": 9100, "status": "not_paid"}))
+    assert sent and sent[0]["type"] == "self_invoice", out[0].text
+    assert state["type"] == "self_invoice"
+
+
+def test_sent_document_keeps_type_but_not_einvoice_fields(server_module):
+    doc = {**_sent_self_invoice(), "e_invoice": True, "ei_raw": {"x": 1}}
+    body = server_module._keep_number({"payments_list": []}, doc)
+    assert body["type"] == "self_supplier_invoice"
+    assert "ei_raw" not in body and "e_invoice" not in body
+
+
+def test_failed_read_back_says_the_write_happened(server_module):
+    from fattureincloud_python_sdk.exceptions import ApiException
+    server = server_module
+    calls = {"n": 0}
+
+    def _get(**_):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise ApiException(status=500)
+        return _obj_response(_sent_self_invoice())
+
+    with patch.object(server.issued_api, "get_issued_document", side_effect=_get), \
+         patch.object(server.issued_api, "modify_issued_document", return_value=_obj_response({})):
+        out = asyncio.run(server.call_tool("update_document", {"document_id": 600, "revenue_detect": False}))
+    assert "SCRITTA" in out[0].text and "NON ripetere" in out[0].text
