@@ -5,17 +5,20 @@ Each MCP client authenticates with its OWN Fatture in Cloud access token:
 
     Authorization: Bearer <FIC access token>
 
-The server holds no FIC token. It verifies each token against the FIC API (for
-the configured company) before any MCP traffic, then binds it to the request so
-every SDK call made for that client uses that client's token. Many tokens can be
-used concurrently. The company is fixed server-side via FIC_COMPANY_ID; clients
-cannot choose it.
+The company is part of the URL, as in the FIC API itself:
+
+    POST /mcp/c/<company id>
+
+The server holds no FIC token and no company. It verifies each token against the
+FIC API for the company in the URL before any MCP traffic, then binds both to the
+request so every SDK call made for that client uses that client's token and
+company. A token reaches only the companies FIC lets it reach. Many tokens and
+companies can be used concurrently.
 
 The transport is stateless: each HTTP request is authenticated and served on its
 own, so a session can never outlive or borrow another request's credentials.
 
 Environment:
-    FIC_COMPANY_ID     required, the only company this deployment serves
     PORT               listen port (default 8000; Railway sets it)
     MCP_ALLOWED_HOSTS  comma-separated public hostnames; enables Host/Origin checks
     TRUSTED_PROXY_HOPS reverse proxies in front that append to X-Forwarded-For
@@ -65,7 +68,6 @@ class ConfigError(Exception):
 
 @dataclass
 class Settings:
-    company_id: int
     host: str = "::"
     port: int = 8000
     allowed_hosts: list[str] = field(default_factory=list)
@@ -78,11 +80,8 @@ def load_settings(env) -> Settings:
             "FIC_ACCESS_TOKEN is set: the HTTP server must not hold a FIC token. "
             "Clients send their own via 'Authorization: Bearer'. Unset it (and "
             "make sure no .env file provides it).")
-    raw = (env.get("FIC_COMPANY_ID") or "").strip()
-    if not raw.isdigit() or int(raw) <= 0:
-        raise ConfigError("FIC_COMPANY_ID must be set to a positive integer.")
     hosts = [h.strip() for h in env.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
-    return Settings(company_id=int(raw), host=env.get("HOST", "::"),
+    return Settings(host=env.get("HOST", "::"),
                     port=int(env.get("PORT", "8000")), allowed_hosts=hosts,
                     trusted_proxy_hops=int(env.get("TRUSTED_PROXY_HOPS", "1")))
 
@@ -91,12 +90,12 @@ class FicUnavailable(Exception):
     pass
 
 
-def verify_with_fic(token: str) -> bool:
-    """True if FIC accepts the token for the configured company."""
+def verify_with_fic(token: str, company_id: int) -> bool:
+    """True if FIC accepts the token for the company."""
     with auth.bound_token(token):
         try:
             server.companies_api.get_company_info(
-                company_id=server.COMPANY_ID, _request_timeout=FIC_VERIFY_TIMEOUT_SECONDS)
+                company_id=company_id, _request_timeout=FIC_VERIFY_TIMEOUT_SECONDS)
         except ApiException as e:
             if e.status in (401, 403, 404):
                 return False
@@ -156,17 +155,17 @@ class RejectAmbiguousFraming:
 
 class BearerAuth:
     """ASGI gate in front of the MCP transport: checks the bearer token, verifies
-    it with FIC (once per token at a time, then cached briefly), rate-limits
-    unverified attempts per client IP, then binds the token for the downstream
-    MCP request."""
+    it with FIC for the company in the URL (once per token and company at a time,
+    then cached briefly), rate-limits unverified attempts per client IP, then
+    binds the token and company for the downstream MCP request."""
 
     def __init__(self, app, verify_token, trusted_proxy_hops=0):
         self.app = app
         self.verify_token = verify_token
         self.trusted_proxy_hops = trusted_proxy_hops
-        self._verified: dict[str, float] = {}             # fingerprint -> expiry
+        self._verified: dict[tuple[str, int], float] = {}     # (fingerprint, company) -> expiry
         self._attempts: OrderedDict[str, deque] = OrderedDict()  # ip -> attempt times
-        self._inflight: dict[str, asyncio.Future] = {}    # fingerprint -> verification
+        self._inflight: dict[tuple[str, int], asyncio.Future] = {}
 
     def _client_ip(self, scope, headers):
         peer = (scope.get("client") or ("unknown",))[0]
@@ -212,23 +211,23 @@ class BearerAuth:
             with contextlib.suppress(ValueError):
                 q.remove(now)
 
-    def _is_verified(self, fp, now):
-        exp = self._verified.get(fp)
+    def _is_verified(self, key, now):
+        exp = self._verified.get(key)
         return exp is not None and exp > now
 
-    def _remember(self, fp, now):
+    def _remember(self, key, now):
         if len(self._verified) >= VERIFIED_CACHE_MAX:
             self._verified = {k: v for k, v in self._verified.items() if v > now}
             if len(self._verified) >= VERIFIED_CACHE_MAX:
                 self._verified.clear()
-        self._verified[fp] = now + VERIFIED_TTL_SECONDS
+        self._verified[key] = now + VERIFIED_TTL_SECONDS
 
-    async def _verify_once(self, fp, token):
-        fut = self._inflight.get(fp)
+    async def _verify_once(self, key, token):
+        fut = self._inflight.get(key)
         if fut is None:
-            fut = asyncio.ensure_future(asyncio.to_thread(self.verify_token, token))
-            self._inflight[fp] = fut
-            fut.add_done_callback(lambda _f: self._inflight.pop(fp, None))
+            fut = asyncio.ensure_future(asyncio.to_thread(self.verify_token, token, key[1]))
+            self._inflight[key] = fut
+            fut.add_done_callback(lambda _f: self._inflight.pop(key, None))
         return await asyncio.shield(fut)
 
     async def __call__(self, scope, receive, send):
@@ -253,8 +252,10 @@ class BearerAuth:
         token = token.strip()
         well_formed = scheme.lower() == "bearer" and auth.is_valid_token_format(token)
         fp = auth.token_fingerprint(token) if well_formed else None
+        company_id = scope["path_params"]["company_id"]
+        key = (fp, company_id)
 
-        if not (fp and self._is_verified(fp, now)):
+        if not (fp and self._is_verified(key, now)):
             if not self._reserve_attempt(ip, now):
                 return await _json(429, "too_many_failed_attempts",
                                    {"Retry-After": str(AUTH_FAILURE_WINDOW_SECONDS)})(scope, receive, send)
@@ -262,17 +263,17 @@ class BearerAuth:
                 return await _json(401, "missing_or_malformed_bearer_token",
                                    unauthorized)(scope, receive, send)
             try:
-                ok = await self._verify_once(fp, token)
+                ok = await self._verify_once(key, token)
             except FicUnavailable as e:
                 # The attempt stays counted: an outage must not lift the cap on
                 # unverified tokens this client can send to FIC.
                 log.warning("token %s… not verifiable: %s", fp[:8], e)
                 return await _json(503, "fic_unavailable")(scope, receive, send)
             if not ok:
-                log.info("rejected token %s… from %s", fp[:8], ip)
+                log.info("rejected token %s… for company %s from %s", fp[:8], company_id, ip)
                 return await _json(401, "invalid_token", unauthorized)(scope, receive, send)
             self._release_attempt(ip, now)
-            self._remember(fp, time.monotonic())
+            self._remember(key, time.monotonic())
 
         try:
             body = await asyncio.wait_for(_read_body(receive), BODY_READ_TIMEOUT_SECONDS)
@@ -291,7 +292,7 @@ class BearerAuth:
             replayed = True
             return {"type": "http.request", "body": body, "more_body": False}
 
-        with auth.bound_token(token):
+        with auth.bound_request(token, company_id):
             await self.app(scope, replay, send)
 
 
@@ -330,7 +331,7 @@ def create_app(*, verify_token=verify_with_fic, allowed_hosts=None,
             Route("/healthz", _health, methods=["GET"]),
             # Stateless JSON mode has no server-to-client stream: GET (SSE) and
             # DELETE (session end) are refused before any auth or FIC call.
-            Route("/mcp", BearerAuth(mcp_asgi, verify_token, trusted_proxy_hops),
+            Route("/mcp/c/{company_id:int}", BearerAuth(mcp_asgi, verify_token, trusted_proxy_hops),
                   methods=["POST"]),
         ],
         middleware=[Middleware(RejectAmbiguousFraming)],
@@ -359,7 +360,6 @@ def main():
         settings = load_settings(os.environ)
     except ConfigError as e:
         raise SystemExit(f"config error: {e}")
-    server.COMPANY_ID = settings.company_id
     app = create_app(allowed_hosts=settings.allowed_hosts,
                      trusted_proxy_hops=settings.trusted_proxy_hops)
     # proxy_headers off: uvicorn would trust the client-controlled left end of
