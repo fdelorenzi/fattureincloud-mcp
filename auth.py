@@ -15,6 +15,7 @@ from contextvars import ContextVar
 import fattureincloud_python_sdk as fic
 
 current_token: ContextVar[str | None] = ContextVar("fic_request_token", default=None)
+current_company: ContextVar[int | None] = ContextVar("fic_request_company", default=None)
 
 # Printable, no whitespace/control chars (blocks header injection), sane length.
 _TOKEN_RE = re.compile(r"^[\x21-\x7e]{16,4096}$")
@@ -36,6 +37,16 @@ def bound_token(token: str):
         yield
     finally:
         current_token.reset(reset)
+
+
+@contextmanager
+def bound_request(token: str, company_id: int):
+    reset = current_company.set(company_id)
+    try:
+        with bound_token(token):
+            yield
+    finally:
+        current_company.reset(reset)
 
 
 class RequestScopedConfiguration(fic.Configuration):

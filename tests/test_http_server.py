@@ -25,9 +25,12 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 COMPANY_ID = 100
+OTHER_COMPANY_ID = 200
+MCP_PATH = f"/mcp/c/{COMPANY_ID}"
 TOKEN_A = "a/token-alpha-0123456789abcdef"
 TOKEN_B = "a/token-bravo-0123456789abcdef"
 VALID_TOKENS = {TOKEN_A: "Alpha srl", TOKEN_B: "Bravo spa"}
+TOKEN_COMPANIES = {TOKEN_A: {COMPANY_ID, OTHER_COMPANY_ID}, TOKEN_B: {COMPANY_ID}}
 
 
 # --- harness -----------------------------------------------------------------
@@ -79,6 +82,8 @@ class FakeFic:
             self.requests.append((token, company))
             if token not in VALID_TOKENS:
                 return JSONResponse({"error": {"message": "Unauthorized"}}, status_code=401)
+            if company not in TOKEN_COMPANIES[token]:
+                return JSONResponse({"error": {"message": "Forbidden"}}, status_code=403)
             await asyncio.sleep(0.05)  # widen the window for concurrent requests
             return JSONResponse({"data": {"id": company, "name": VALID_TOKENS[token]}})
 
@@ -100,7 +105,7 @@ def fic():
 def http_server(tmp_path, monkeypatch, fic):
     monkeypatch.setenv("FIC_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("FIC_ACCESS_TOKEN", raising=False)
-    monkeypatch.setenv("FIC_COMPANY_ID", str(COMPANY_ID))
+    monkeypatch.delenv("FIC_COMPANY_ID", raising=False)
     for mod in ("server", "cache", "auth", "http_server"):
         sys.modules.pop(mod, None)
     mod = importlib.import_module("http_server")
@@ -112,7 +117,7 @@ def http_server(tmp_path, monkeypatch, fic):
 @pytest.fixture
 def mcp_url(http_server):
     with _Served(http_server.create_app()) as served:
-        yield served.url + "/mcp"
+        yield served.url + MCP_PATH
 
 
 async def _call(url, token, tool, args=None):
@@ -129,24 +134,17 @@ async def _call(url, token, tool, args=None):
 
 def test_refuses_to_start_with_server_side_fic_token(http_server):
     with pytest.raises(http_server.ConfigError, match="FIC_ACCESS_TOKEN"):
-        http_server.load_settings({"FIC_ACCESS_TOKEN": "x", "FIC_COMPANY_ID": "100"})
-
-
-@pytest.mark.parametrize("value", [None, "", "0", "-3", "abc"])
-def test_refuses_to_start_without_valid_company_id(http_server, value):
-    env = {} if value is None else {"FIC_COMPANY_ID": value}
-    with pytest.raises(http_server.ConfigError, match="FIC_COMPANY_ID"):
-        http_server.load_settings(env)
+        http_server.load_settings({"FIC_ACCESS_TOKEN": "x"})
 
 
 def test_settings_defaults(http_server):
-    s = http_server.load_settings({"FIC_COMPANY_ID": "100"})
-    assert (s.company_id, s.port, s.allowed_hosts) == (100, 8000, [])
+    s = http_server.load_settings({})
+    assert (s.port, s.allowed_hosts) == (8000, [])
 
 
 def test_settings_from_env(http_server):
     s = http_server.load_settings({
-        "FIC_COMPANY_ID": "100", "PORT": "9123",
+        "PORT": "9123",
         "MCP_ALLOWED_HOSTS": "fic.up.railway.app, mcp.example.com",
     })
     assert s.port == 9123
@@ -156,7 +154,7 @@ def test_settings_from_env(http_server):
 # --- HTTP auth gate ----------------------------------------------------------------
 
 def test_health_endpoint_needs_no_auth(mcp_url):
-    r = httpx.get(mcp_url.removesuffix("/mcp") + "/healthz")
+    r = httpx.get(mcp_url.removesuffix(MCP_PATH) + "/healthz")
     assert r.status_code == 200
     assert r.json() == {"status": "ok"}
 
@@ -199,15 +197,15 @@ def test_repeated_auth_failures_are_rate_limited(mcp_url):
 def test_fic_outage_during_verification_is_503(http_server, fic):
     http_server.server.configuration.host = "http://127.0.0.1:1"  # nothing listens
     with _Served(http_server.create_app()) as served:
-        r = httpx.post(served.url + "/mcp", json={},
+        r = httpx.post(served.url + MCP_PATH, json={},
                        headers={"Authorization": f"Bearer {TOKEN_A}"})
     assert r.status_code == 503
 
 
 def test_dns_rebinding_protection_rejects_unknown_host(http_server):
     with _Served(http_server.create_app(allowed_hosts=["mcp.example.com"],
-                                        verify_token=lambda t: True)) as served:
-        r = httpx.post(served.url + "/mcp", json={},
+                                        verify_token=lambda t, c: True)) as served:
+        r = httpx.post(served.url + MCP_PATH, json={},
                        headers={"Authorization": f"Bearer {TOKEN_A}"})
     assert r.status_code in (403, 421)
 
@@ -246,13 +244,38 @@ def test_concurrent_clients_with_different_tokens_are_isolated(mcp_url, fic):
     assert {company for _, company in fic.requests} == {COMPANY_ID}
 
 
+def test_company_comes_from_the_url_and_is_verified_per_company(http_server, fic):
+    other = f"/mcp/c/{OTHER_COMPANY_ID}"
+
+    async def run(base):
+        return await asyncio.gather(
+            _call(base + MCP_PATH, TOKEN_A, "get_company_info"),
+            _call(base + other, TOKEN_A, "get_company_info"))
+
+    with _Served(http_server.create_app()) as served:
+        texts = asyncio.run(run(served.url))
+        denied = httpx.post(served.url + other, json={},
+                            headers={"Authorization": f"Bearer {TOKEN_B}"})
+    assert [json.loads(t)["name"] for t in texts] == ["Alpha srl"] * 2
+    assert fic.requests.count((TOKEN_A, COMPANY_ID)) == 2
+    assert fic.requests.count((TOKEN_A, OTHER_COMPANY_ID)) == 2
+    assert denied.status_code == 401
+
+
+def test_mcp_without_company_is_not_served(mcp_url, fic):
+    r = httpx.post(mcp_url.removesuffix(MCP_PATH) + "/mcp", json={},
+                   headers={"Authorization": f"Bearer {TOKEN_A}"})
+    assert r.status_code == 404
+    assert fic.requests == []
+
+
 def test_tool_errors_do_not_leak_tracebacks(http_server, fic):
     async def run(url):
         return await _call(url, TOKEN_A, "get_company_info")
 
-    with _Served(http_server.create_app(verify_token=lambda t: True)) as served:
+    with _Served(http_server.create_app(verify_token=lambda t, c: True)) as served:
         http_server.server.configuration.host = "http://127.0.0.1:1"
-        text = asyncio.run(run(served.url + "/mcp"))
+        text = asyncio.run(run(served.url + MCP_PATH))
     assert text.startswith("Errore:")
     assert "Traceback" not in text
 
@@ -260,12 +283,12 @@ def test_tool_errors_do_not_leak_tracebacks(http_server, fic):
 # --- remote-mode hardening -------------------------------------------------------
 
 def test_settings_default_bind_is_dual_stack(http_server):
-    assert http_server.load_settings({"FIC_COMPANY_ID": "100"}).host == "::"
+    assert http_server.load_settings({}).host == "::"
 
 
 def test_settings_trusted_proxy_hops(http_server):
-    assert http_server.load_settings({"FIC_COMPANY_ID": "100"}).trusted_proxy_hops == 1
-    s = http_server.load_settings({"FIC_COMPANY_ID": "100", "TRUSTED_PROXY_HOPS": "0"})
+    assert http_server.load_settings({}).trusted_proxy_hops == 1
+    s = http_server.load_settings({"TRUSTED_PROXY_HOPS": "0"})
     assert s.trusted_proxy_hops == 0
 
 
@@ -282,19 +305,19 @@ def _flood(url, xff_for):
 def test_spoofed_forwarded_for_does_not_bypass_rate_limit(http_server):
     # Client rotates the left (spoofable) part; the proxy appends the real IP.
     with _Served(http_server.create_app(trusted_proxy_hops=1)) as served:
-        statuses = _flood(served.url + "/mcp", lambda i: f"10.0.0.{i}, 203.0.113.9")
+        statuses = _flood(served.url + MCP_PATH, lambda i: f"10.0.0.{i}, 203.0.113.9")
     assert statuses[-1] == 429
 
 
 def test_rate_limit_is_per_real_client_behind_proxy(http_server):
     with _Served(http_server.create_app(trusted_proxy_hops=1)) as served:
-        statuses = _flood(served.url + "/mcp", lambda i: f"203.0.113.{i}")
+        statuses = _flood(served.url + MCP_PATH, lambda i: f"203.0.113.{i}")
     assert 429 not in statuses
 
 
 def test_forwarded_for_ignored_when_no_trusted_proxy(http_server):
     with _Served(http_server.create_app(trusted_proxy_hops=0)) as served:
-        statuses = _flood(served.url + "/mcp", lambda i: f"203.0.113.{i}")
+        statuses = _flood(served.url + MCP_PATH, lambda i: f"203.0.113.{i}")
     assert statuses[-1] == 429
 
 
@@ -373,7 +396,7 @@ def test_get_on_mcp_is_405_without_calling_fic(mcp_url, fic):
 
 def test_declared_oversized_body_is_413_before_auth(mcp_url, fic, http_server):
     resp = _raw(mcp_url, (
-        f"POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN_A}\r\n"
+        f"POST {MCP_PATH} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN_A}\r\n"
         f"Content-Length: {http_server.MAX_BODY_BYTES + 1}\r\n\r\n").encode())
     assert resp.startswith(b"HTTP/1.1 413")
     assert fic.requests == []
@@ -384,8 +407,8 @@ def test_streamed_oversized_body_is_413(http_server):
         for _ in range(http_server.MAX_BODY_BYTES // 65536 + 2):
             yield b"x" * 65536
 
-    with _Served(http_server.create_app(verify_token=lambda t: True)) as served:
-        r = httpx.post(served.url + "/mcp", content=chunks(),
+    with _Served(http_server.create_app(verify_token=lambda t, c: True)) as served:
+        r = httpx.post(served.url + MCP_PATH, content=chunks(),
                        headers={"Authorization": f"Bearer {TOKEN_A}"})
     assert r.status_code == 413
 
@@ -402,7 +425,7 @@ def _raw(url, request: bytes) -> bytes:
 
 def test_ambiguous_framing_is_rejected_and_connection_closed(mcp_url, fic):
     resp = _raw(mcp_url, (
-        b"POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+        f"POST {MCP_PATH} HTTP/1.1\r\nHost: localhost\r\n".encode() +
         b"Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"
         b"0\r\n\r\nGET /healthz?smuggled=1 HTTP/1.1\r\nHost: localhost\r\n\r\n"))
     assert resp.startswith(b"HTTP/1.1 400")
@@ -411,11 +434,11 @@ def test_ambiguous_framing_is_rejected_and_connection_closed(mcp_url, fic):
 
 
 def test_attempts_still_count_while_fic_is_unavailable(http_server):
-    def down(token):
+    def down(token, company):
         raise http_server.FicUnavailable("FIC returned 502")
 
     with _Served(http_server.create_app(verify_token=down)) as served:
-        statuses = [httpx.post(served.url + "/mcp", json={}, headers={
+        statuses = [httpx.post(served.url + MCP_PATH, json={}, headers={
             "Authorization": f"Bearer a/token-invalid-{i:020d}"}).status_code
             for i in range(15)]
     assert statuses[0] == 503
@@ -424,5 +447,5 @@ def test_attempts_still_count_while_fic_is_unavailable(http_server):
 
 def test_rate_limit_groups_an_ipv6_client_by_its_64(http_server):
     with _Served(http_server.create_app(trusted_proxy_hops=1)) as served:
-        statuses = _flood(served.url + "/mcp", lambda i: f"2001:db8:1:2::{i + 1:x}")
+        statuses = _flood(served.url + MCP_PATH, lambda i: f"2001:db8:1:2::{i + 1:x}")
     assert statuses[-1] == 429

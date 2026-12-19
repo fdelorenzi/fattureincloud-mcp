@@ -37,8 +37,8 @@ How a request is handled:
 
 1. **Format check.** A missing, non-Bearer or malformed token gets `401` before
    any MCP processing.
-2. **Verification with FIC.** The server calls `GET /c/{FIC_COMPANY_ID}/company/info`
-   with the caller's token. If FIC rejects it, the client gets `401`. If FIC is
+2. **Verification with FIC.** The server calls `GET /c/{company id}/company/info`
+   with the caller's token, for the company in the request URL. If FIC rejects it, the client gets `401`. If FIC is
    unreachable, the client gets `503`. A successful check is remembered for 5
    minutes (keyed by a SHA-256 fingerprint, never the token itself).
 3. **Rate limiting.** Each client IP gets ten unverified attempts per 60 seconds;
@@ -54,15 +54,16 @@ How a request is handled:
    outlive or borrow another request's credentials. This also means the server
    works behind any HTTP proxy, needs no sticky sessions, and can scale to zero.
 
-`FIC_COMPANY_ID` is fixed on the server. Clients cannot choose a company, and a
-token that has no access to that company is rejected at step 2. One deployment
-serves one company. To serve two companies, deploy twice.
+The company is in the URL, as in the FIC API: `/mcp/c/<company id>`. The server
+holds no company. A token that has no access to that company is rejected at
+step 2, so a client reaches only the companies its FIC token reaches. One
+deployment can serve any number of companies and tokens.
 
 Endpoints:
 
 | Path | Method | Auth | Purpose |
 |---|---|---|---|
-| `/mcp` | `POST` only | Bearer token | MCP endpoint. `GET`/`DELETE` get `405` before auth. |
+| `/mcp/c/<company id>` | `POST` only | Bearer token | MCP endpoint. `GET`/`DELETE` get `405` before auth. |
 | `/healthz` | `GET` | none | Health check for the platform. Never calls FIC. |
 
 ---
@@ -73,7 +74,6 @@ The server reads only these environment variables:
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `FIC_COMPANY_ID` | **yes** | — | Positive integer. The only company this deployment serves. The server refuses to start without it. |
 | `MCP_ALLOWED_HOSTS` | strongly recommended | empty (checks off) | Comma-separated public hostnames, e.g. `fic-mcp.up.railway.app,mcp.example.com`. Turns on Host and Origin validation (DNS-rebinding protection). Origins allowed are `https://<host>`. The value must match the `Host` header exactly: if clients connect with an explicit port, include it (`localhost:8000`). |
 | `TRUSTED_PROXY_HOPS` | depends on platform | `1` | How many proxies in front of the container append to `X-Forwarded-For`. The entry that many hops from the right is taken as the client IP; anything further left is ignored because the client controls it. `0` = use the TCP peer address (no proxy). See [§14](#client-ip-and-trusted_proxy_hops) for how to check it. |
 | `PORT` | no | `8000` (set in the image) | Listen port. Railway, Render, Cloud Run and Heroku inject their own value; the server reads it. |
@@ -132,7 +132,6 @@ Either of these works:
 
 | Variable | Value |
 |---|---|
-| `FIC_COMPANY_ID` | your company id |
 | `MCP_ALLOWED_HOSTS` | `<name>.up.railway.app` (plus your custom domain, if any) |
 | `TRUSTED_PROXY_HOPS` | `1` (Railway's edge). Add 1 if you put Cloudflare in front. |
 
@@ -142,7 +141,7 @@ Either of these works:
 
 - *Settings → Networking → Generate Domain* gives you `https://<name>.up.railway.app`.
   Railway terminates TLS at its edge.
-- MCP endpoint: `https://<name>.up.railway.app/mcp`.
+- MCP endpoint: `https://<name>.up.railway.app/mcp/c/<company id>`.
 - The server binds dual-stack, so Railway's private network
   (`<service>.railway.internal`, IPv6) can reach it too, for example from another
   service in the same project. Private traffic does not pass through the edge, so
@@ -169,12 +168,11 @@ provider, then append the domain to `MCP_ALLOWED_HOSTS`.
 
    | Variable | Value |
    |---|---|
-   | `FIC_COMPANY_ID` | your company id |
    | `MCP_ALLOWED_HOSTS` | `<name>.onrender.com` |
    | `TRUSTED_PROXY_HOPS` | start with `1`, then check it ([§14](#client-ip-and-trusted_proxy_hops)) |
 
 Render injects `PORT` (10000 by default) and terminates TLS. The endpoint is
-`https://<name>.onrender.com/mcp`. Auto-deploy on push is on by default.
+`https://<name>.onrender.com/mcp/c/<company id>`. Auto-deploy on push is on by default.
 
 ### Or as a Blueprint
 
@@ -188,7 +186,6 @@ services:
     plan: starter
     healthCheckPath: /healthz
     envVars:
-      - key: FIC_COMPANY_ID
         sync: false          # Render asks for the value at creation
       - key: MCP_ALLOWED_HOSTS
         value: fattureincloud-mcp.onrender.com
@@ -214,7 +211,6 @@ app = "fic-mcp-<yourco>"
 primary_region = "fra"            # pick the region closest to you
 
 [env]
-  FIC_COMPANY_ID = "123456"
   MCP_ALLOWED_HOSTS = "fic-mcp-<yourco>.fly.dev"
   TRUSTED_PROXY_HOPS = "1"
 
@@ -240,11 +236,10 @@ fly deploy
 fly scale count 1                 # fly launch may create 2 Machines; see §14
 ```
 
-The endpoint is `https://fic-mcp-<yourco>.fly.dev/mcp`. For a custom domain:
+The endpoint is `https://fic-mcp-<yourco>.fly.dev/mcp/c/<company id>`. For a custom domain:
 `fly certs add mcp.example.com`, point DNS as instructed, and add the domain to
 `MCP_ALLOWED_HOSTS`.
 
-`FIC_COMPANY_ID` is not a secret, so `[env]` is fine. Do not use `fly secrets`
 for a FIC token: the server must not hold one.
 
 ---
@@ -262,7 +257,7 @@ gcloud run deploy fattureincloud-mcp \
   --region europe-west8 \
   --allow-unauthenticated \
   --max-instances 1 \
-  --set-env-vars FIC_COMPANY_ID=123456,TRUSTED_PROXY_HOPS=1
+  --set-env-vars TRUSTED_PROXY_HOPS=1
 ```
 
 - `--allow-unauthenticated` is required. Cloud Run's own IAM authentication
@@ -281,7 +276,7 @@ gcloud run services update fattureincloud-mcp --region europe-west8 \
   --update-env-vars MCP_ALLOWED_HOSTS=fattureincloud-mcp-<hash>.europe-west8.run.app
 ```
 
-The endpoint is `https://<that host>/mcp`. Scaling to zero is fine: after a cold
+The endpoint is `https://<that host>/mcp/c/<company id>`. Scaling to zero is fine: after a cold
 start the only cost is one more FIC verification per token.
 
 ---
@@ -294,7 +289,7 @@ Use the container registry so Heroku runs the same `Dockerfile`:
 heroku login
 heroku container:login
 heroku create fic-mcp-<yourco>
-heroku config:set FIC_COMPANY_ID=123456 \
+heroku config:set \
   MCP_ALLOWED_HOSTS=fic-mcp-<yourco>-<hash>.herokuapp.com \
   TRUSTED_PROXY_HOPS=1
 heroku container:push web
@@ -322,7 +317,6 @@ docker build -t fattureincloud-mcp .
 
 docker run -d --name fic-mcp --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
-  -e FIC_COMPANY_ID=123456 \
   -e MCP_ALLOWED_HOSTS=mcp.example.com \
   -e TRUSTED_PROXY_HOPS=1 \
   fattureincloud-mcp
@@ -355,7 +349,6 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      FIC_COMPANY_ID: "123456"
       MCP_ALLOWED_HOSTS: mcp.example.com
       TRUSTED_PROXY_HOPS: "1"
     # no "ports": only Caddy reaches it, over the compose network
@@ -380,7 +373,7 @@ mcp.example.com {
 
 For a quick local test without a proxy, run with `-p 127.0.0.1:8000:8000
 -e TRUSTED_PROXY_HOPS=0 -e MCP_ALLOWED_HOSTS=localhost:8000` and use
-`http://localhost:8000/mcp`. Use plain HTTP only on your own machine.
+`http://localhost:8000/mcp/c/<company id>`. Use plain HTTP only on your own machine.
 
 ---
 
@@ -399,7 +392,6 @@ Runner or ECS behind a load balancer all work the same way. The server needs:
 | Instances | 1 (see [§14](#scaling-and-state)); scale-to-zero is fine |
 | Disk | none. Nothing is written except optional cache files under `/tmp`. |
 | Egress | outbound HTTPS to FIC and, for `file_url` attachments, to the public internet |
-| Variables | `FIC_COMPANY_ID`, `MCP_ALLOWED_HOSTS`, `TRUSTED_PROXY_HOPS` |
 | Public URL | HTTPS only |
 
 Do not use a platform's own HTTP authentication in front of `/mcp` if it reads
@@ -410,7 +402,6 @@ the `Authorization` header: that header carries the FIC token.
 ```bash
 az containerapp up --name fic-mcp --resource-group <rg> --location westeurope \
   --source . --ingress external --target-port 8000 \
-  --env-vars FIC_COMPANY_ID=123456 TRUSTED_PROXY_HOPS=1
 ```
 
 Then set `MCP_ALLOWED_HOSTS` to the printed `*.azurecontainerapps.io` hostname
@@ -439,7 +430,6 @@ spec:
           image: <registry>/fattureincloud-mcp:<tag>
           ports: [{ containerPort: 8000 }]
           env:
-            - { name: FIC_COMPANY_ID, value: "123456" }
             - { name: MCP_ALLOWED_HOSTS, value: mcp.example.com }
             - { name: TRUSTED_PROXY_HOPS, value: "1" }
           readinessProbe: { httpGet: { path: /healthz, port: 8000 } }
@@ -479,7 +469,7 @@ spec:
    ```
 2. Smoke test from your machine, with your own token:
    ```bash
-   MCP_URL=https://<host>/mcp FIC_TOKEN=<your FIC token> \
+   MCP_URL=https://<host>/mcp/c/<company id> FIC_TOKEN=<your FIC token> \
      .venv/bin/python scripts/smoke_remote.py
    ```
    It checks that missing, malformed and wrong tokens are refused. It then runs
@@ -496,7 +486,7 @@ Each user puts **their own** token in their own client config.
 **Claude Code:**
 
 ```bash
-claude mcp add --transport http fattureincloud https://<host>/mcp \
+claude mcp add --transport http fattureincloud https://<host>/mcp/c/<company id> \
   --header "Authorization: Bearer $FIC_TOKEN"
 ```
 
@@ -508,7 +498,7 @@ claude mcp add --transport http fattureincloud https://<host>/mcp \
   "mcpServers": {
     "fattureincloud": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://<host>/mcp",
+      "args": ["-y", "mcp-remote", "https://<host>/mcp/c/<company id>",
                "--header", "Authorization:Bearer ${FIC_TOKEN}"],
       "env": { "FIC_TOKEN": "<your FIC token>" }
     }
@@ -547,7 +537,7 @@ after the first deploy:
 
 1. Send a request with a wrong token from your own connection:
    ```bash
-   curl -s -o /dev/null -w '%{http_code}\n' -X POST https://<host>/mcp \
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST https://<host>/mcp/c/<company id> \
      -H 'Authorization: Bearer not-a-real-token-0000000000'
    ```
 2. In the platform logs, find the line `rejected token …… from <ip>`.
@@ -643,12 +633,10 @@ or rebuild the Docker image).
 | Symptom | Cause and fix |
 |---|---|
 | Service exits with `config error: FIC_ACCESS_TOKEN is set` | Remove `FIC_ACCESS_TOKEN` from the platform variables. |
-| Service exits with `config error: FIC_COMPANY_ID must be set` | Set `FIC_COMPANY_ID` to the numeric id. |
 | Startup fails with `Address family not supported` | The platform has no IPv6. Set `HOST=0.0.0.0`. |
 | Health check fails, logs show `listening on [::]:8000` but the platform expects another port | The platform did not inject `PORT`. Set `PORT` to the port it expects, or set its internal port to 8000. |
 | `421 Misdirected Request` / `Invalid Host header` | The `Host` the client used is not in `MCP_ALLOWED_HOSTS`. Add it exactly, with the port if there is one. |
 | `403` with an `Origin` error | A browser-based client sent an `Origin` that is not `https://<allowed host>`. |
-| `401` with a token that works locally | The token has no access to `FIC_COMPANY_ID`, or was revoked. |
 | `503` | FIC was unreachable while verifying the token. Retry; check FIC status. |
 | `429` | Ten failed attempts from your IP in 60 s. Wait a minute. If everyone shares one IP in the logs, fix `TRUSTED_PROXY_HOPS`. |
 | `405` | The client sent `GET` (SSE) to `/mcp`. The server is stateless and accepts `POST` only; use a client that supports Streamable HTTP with JSON responses. |
