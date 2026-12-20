@@ -82,6 +82,11 @@ _load_dotenv(Path(__file__).resolve().parent / ".env")
 
 ACCESS_TOKEN = os.getenv("FIC_ACCESS_TOKEN", "")
 COMPANY_ID = int(os.getenv("FIC_COMPANY_ID", "0"))
+
+
+def active_company_id() -> int:
+    company = auth.current_company.get()
+    return COMPANY_ID if company is None else company
 SENDER_EMAIL = os.getenv("FIC_SENDER_EMAIL", "")
 
 # Show full tracebacks in tool errors (useful locally); the HTTP server turns this off.
@@ -204,7 +209,7 @@ def get_client_by_id(client_id, *, company_id=None, fresh=False):
     """`fresh` skips the cached copy: a document's SDI code and fiscal data, or a
     client about to be rewritten, must reflect edits made in the FIC UI."""
     if company_id is None:
-        company_id = COMPANY_ID
+        company_id = active_company_id()
     resource = f"client_{client_id}"
     hit = None if fresh else cache.get(resource, company_id, ttl=timedelta(hours=24))
     if hit is not None:
@@ -220,7 +225,7 @@ def get_client_by_id(client_id, *, company_id=None, fresh=False):
 
 def get_ei_code_for_client(client_id, *, company_id=None):
     if company_id is None:
-        company_id = COMPANY_ID
+        company_id = active_company_id()
     try:
         client = get_client_by_id(client_id, company_id=company_id)
         if client:
@@ -544,7 +549,7 @@ def _keep_number(data, doc):
 def _read_back(get_fn, document_id):
     """Re-read a document just written; a failed read must not look like a failed write."""
     try:
-        return _list_page(get_fn, company_id=COMPANY_ID, document_id=document_id,
+        return _list_page(get_fn, company_id=active_company_id(), document_id=document_id,
                           fieldset="detailed").data.to_dict()
     except Exception as exc:
         raise RuntimeError(
@@ -558,7 +563,7 @@ def _modify_issued(document_id, data, orig):
 
     Returns ``(modify_response, document_as_read_back)``."""
     response = issued_api.modify_issued_document(
-        company_id=COMPANY_ID, document_id=document_id,
+        company_id=active_company_id(), document_id=document_id,
         modify_issued_document_request={"data": _keep_number(dict(data), orig)})
     after = _read_back(issued_api.get_issued_document, document_id)
     _check_type_kept(document_id, orig, after)
@@ -571,7 +576,7 @@ def _modify_received(document_id, data, orig):
     if orig.get("type") is not None:
         data.setdefault("type", orig["type"])
     response = received_api.modify_received_document(
-        company_id=COMPANY_ID, document_id=document_id,
+        company_id=active_company_id(), document_id=document_id,
         modify_received_document_request={"data": data})
     after = _read_back(received_api.get_received_document, document_id)
     _check_type_kept(document_id, orig, after)
@@ -917,12 +922,12 @@ def find_billed_cards(client_id, task_ids, invoice_date):
     for doc_type in ("invoice", "credit_note"):
         raw, _ = fetch_all_pages(
             issued_api.list_issued_documents,
-            company_id=COMPANY_ID, type=doc_type, q=f"entity.id = {client_id}",
+            company_id=active_company_id(), type=doc_type, q=f"entity.id = {client_id}",
         )
         for summary in raw:
             doc_id = summary.to_dict().get("id")
             d = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             ).data.to_dict()
             scanned += 1
             ref = {"doc_id": doc_id, "number": d.get("number"), "date": _day(d.get("date"))}
@@ -936,7 +941,7 @@ def find_billed_cards(client_id, task_ids, invoice_date):
 
     year = int(invoice_date[:4])
     company_docs, _ = fetch_all_pages(
-        issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice",
+        issued_api.list_issued_documents, company_id=active_company_id(), type="invoice",
         q=f"date >= '{year}-01-01' and date <= '{year}-12-31'",
     )
     rows = [d.to_dict() for d in company_docs]
@@ -960,7 +965,7 @@ def find_billed_cards(client_id, task_ids, invoice_date):
 def verify_invoice(args):
     """Compare a document on FIC with what was meant to be issued, line by line."""
     doc = issued_api.get_issued_document(
-        company_id=COMPANY_ID, document_id=args["document_id"], fieldset="detailed"
+        company_id=active_company_id(), document_id=args["document_id"], fieldset="detailed"
     ).data
     d = doc.to_dict()
     # The SDK keeps these on the model but strips them from to_dict().
@@ -1024,14 +1029,14 @@ def verify_invoice(args):
 def fetch_vat_types():
     """Return the company's usable VAT types as plain dictionaries."""
     try:
-        vat_types = info_api.list_vat_types(company_id=COMPANY_ID, fieldset="detailed").data
+        vat_types = info_api.list_vat_types(company_id=active_company_id(), fieldset="detailed").data
     except ApiException as exc:
         if exc.status != 403:
             raise
         # Tokens without the settings scope get 403 here; the issued-documents
         # pre-create info carries the same list under the invoice scope.
         vat_types = issued_api.get_issued_document_pre_create_info(
-            company_id=COMPANY_ID, type="invoice"
+            company_id=active_company_id(), type="invoice"
         ).data.to_dict().get("vat_types_list")
     result = []
     for vat_type in vat_types or []:
@@ -1134,7 +1139,7 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
     if supplier_id:
         try:
             client_data = suppliers_api.get_supplier(
-                company_id=COMPANY_ID, supplier_id=supplier_id).data.to_dict()
+                company_id=active_company_id(), supplier_id=supplier_id).data.to_dict()
         except ApiException:
             return None, f"Fornitore con ID {supplier_id} non trovato"
         entity = {"id": supplier_id, **{
@@ -1158,7 +1163,7 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
         entity["ei_code"] = ei_code
 
     if revenue_center:
-        known = fetch_revenue_centers(company_id=COMPANY_ID)
+        known = fetch_revenue_centers(company_id=active_company_id())
         if revenue_center not in known:
             return None, (
                 f"revenue_center '{revenue_center}' non esiste. "
@@ -1260,7 +1265,7 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
         body_data["number"] = number
 
     response = issued_api.create_issued_document(
-        company_id=COMPANY_ID,
+        company_id=active_company_id(),
         create_issued_document_request={"data": body_data}
     )
     d = response.data.to_dict()
@@ -2272,7 +2277,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             docs, meta = fetch_all_pages(
                 issued_api.list_issued_documents,
-                company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
+                company_id=active_company_id(), type=doc_type, q=q, fieldset="detailed"
             )
             invoices = []
             for doc in docs:
@@ -2306,7 +2311,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "get_invoice":
             doc_id = arguments["document_id"]
             response = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             d = response.data.to_dict()
             items = []
@@ -2356,7 +2361,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "get_pdf_url":
             doc_id = arguments["document_id"]
             response = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             d = response.data.to_dict()
             attachment_url = d.get("attachment_url") or d.get("url") or ""
@@ -2375,7 +2380,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "list_clients":
             query = arguments.get("query")
             raw_clients, meta = fetch_all_pages(
-                clients_api.list_clients, company_id=COMPANY_ID
+                clients_api.list_clients, company_id=active_company_id()
             )
             clients = []
             for c in raw_clients:
@@ -2397,7 +2402,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "get_company_info":
-            response = companies_api.get_company_info(company_id=COMPANY_ID)
+            response = companies_api.get_company_info(company_id=active_company_id())
             d = response.data.to_dict()
             info = d.get("info", d)
             result = {"name": info.get("name"), "vat": info.get("vat_number"),
@@ -2421,7 +2426,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 "phone": arguments.get("phone", ""),
             }
             response = clients_api.create_client(
-                company_id=COMPANY_ID,
+                company_id=active_company_id(),
                 create_client_request={"data": client_data}
             )
             d = response.data.to_dict()
@@ -2449,11 +2454,11 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 elif orig.get(f) is not None:
                     client_data[f] = orig[f]
             response = clients_api.modify_client(
-                company_id=COMPANY_ID,
+                company_id=active_company_id(),
                 client_id=client_id,
                 modify_client_request={"data": client_data}
             )
-            cache.invalidate(f"client_{client_id}", COMPANY_ID)
+            cache.invalidate(f"client_{client_id}", active_company_id())
             d = response.data.to_dict()
             result = {
                 "success": True,
@@ -2466,7 +2471,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "list_suppliers":
             query = arguments.get("query")
             raw_suppliers, meta = fetch_all_pages(
-                suppliers_api.list_suppliers, company_id=COMPANY_ID
+                suppliers_api.list_suppliers, company_id=active_company_id()
             )
             suppliers = []
             for s in raw_suppliers:
@@ -2503,7 +2508,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 "bank_iban": arguments.get("bank_iban", ""),
             }
             response = suppliers_api.create_supplier(
-                company_id=COMPANY_ID,
+                company_id=active_company_id(),
                 create_supplier_request={"data": supplier_data}
             )
             d = response.data.to_dict()
@@ -2519,7 +2524,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "update_supplier":
             supplier_id = arguments["supplier_id"]
             try:
-                orig_resp = suppliers_api.get_supplier(company_id=COMPANY_ID, supplier_id=supplier_id)
+                orig_resp = suppliers_api.get_supplier(company_id=active_company_id(), supplier_id=supplier_id)
                 orig = orig_resp.data.to_dict()
             except ApiException:
                 return [TextContent(type="text", text=json.dumps(
@@ -2535,7 +2540,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 elif orig.get(f) is not None:
                     supplier_data[f] = orig[f]
             response = suppliers_api.modify_supplier(
-                company_id=COMPANY_ID,
+                company_id=active_company_id(),
                 supplier_id=supplier_id,
                 modify_supplier_request={"data": supplier_data}
             )
@@ -2638,7 +2643,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 # Raw JSON: FIC sends empty maps as [] (e.g. dn_numerations), which
                 # the SDK's pre-create model rejects.
                 raw = issued_api.get_issued_document_pre_create_info_without_preload_content(
-                    company_id=COMPANY_ID, type="self_supplier_invoice"
+                    company_id=active_company_id(), type="self_supplier_invoice"
                 )
                 if raw.status != 200:
                     return [TextContent(type="text", text=json.dumps({
@@ -2719,7 +2724,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             keep_proforma = arguments.get("keep_proforma", False)
 
             orig_resp = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             orig = orig_resp.data.to_dict()
 
@@ -2754,7 +2759,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             revenue_center = arguments.get("revenue_center") or orig.get("rc_center")
             if revenue_center:
-                known = fetch_revenue_centers(company_id=COMPANY_ID)
+                known = fetch_revenue_centers(company_id=active_company_id())
                 if revenue_center not in known:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
@@ -2781,12 +2786,12 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             body = {"data": body_data}
 
             response = issued_api.create_issued_document(
-                company_id=COMPANY_ID, create_issued_document_request=body
+                company_id=active_company_id(), create_issued_document_request=body
             )
             d = response.data.to_dict()
 
             if not keep_proforma:
-                issued_api.delete_issued_document(company_id=COMPANY_ID, document_id=doc_id)
+                issued_api.delete_issued_document(company_id=active_company_id(), document_id=doc_id)
 
             result = {
                 "success": True,
@@ -2808,7 +2813,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             doc_id = arguments["document_id"]
 
             orig_resp = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             orig = orig_resp.data.to_dict()
 
@@ -2899,7 +2904,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     totals_item["vat"] = {"id": item["vat"]["id"]}
                     totals_items.append(totals_item)
                 totals_response = issued_api.get_existing_issued_document_totals(
-                    company_id=COMPANY_ID,
+                    company_id=active_company_id(),
                     document_id=doc_id,
                     get_existing_issued_document_totals_request={
                         "data": {"items_list": totals_items}
@@ -2923,7 +2928,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             else:
                 revenue_center = orig.get("rc_center")
             if revenue_center:
-                known = fetch_revenue_centers(company_id=COMPANY_ID)
+                known = fetch_revenue_centers(company_id=active_company_id())
                 if revenue_center not in known:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
@@ -3011,7 +3016,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             if arguments.get("preview", False):
                 if calculated_totals is None:
                     totals_response = issued_api.get_existing_issued_document_totals(
-                        company_id=COMPANY_ID,
+                        company_id=active_company_id(),
                         document_id=doc_id,
                         get_existing_issued_document_totals_request={"data": body_data},
                     )
@@ -3050,7 +3055,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             payment_days_override = arguments.get("payment_days")
 
             response = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=source_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=source_id, fieldset="detailed"
             )
             orig = response.data.to_dict()
 
@@ -3087,7 +3092,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             revenue_center = arguments.get("revenue_center") or orig.get("rc_center")
             if revenue_center:
-                known = fetch_revenue_centers(company_id=COMPANY_ID)
+                known = fetch_revenue_centers(company_id=active_company_id())
                 if revenue_center not in known:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
@@ -3107,7 +3112,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 body_data["rc_center"] = revenue_center
             body = {"data": body_data}
             response = issued_api.create_issued_document(
-                company_id=COMPANY_ID, create_issued_document_request=body
+                company_id=active_company_id(), create_issued_document_request=body
             )
             d = response.data.to_dict()
             result = {
@@ -3125,7 +3130,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "delete_invoice":
             doc_id = arguments["document_id"]
             check = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             check_data = check.data.to_dict()
             current_status = check_data.get("ei_status")
@@ -3134,7 +3139,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     "success": False,
                     "error": f"Impossibile eliminare: documento già inviato allo SDI. Stato: {current_status}"
                 }, ensure_ascii=False))]
-            issued_api.delete_issued_document(company_id=COMPANY_ID, document_id=doc_id)
+            issued_api.delete_issued_document(company_id=active_company_id(), document_id=doc_id)
             result = {
                 "success": True, "document_id": doc_id,
                 "number": check_data.get("number"),
@@ -3146,7 +3151,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "send_to_sdi":
             doc_id = arguments["document_id"]
             check = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             check_data = check.data.to_dict()
             current_status = check_data.get("ei_status")
@@ -3156,7 +3161,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     "error": f"Documento già inviato o in elaborazione. Stato: {current_status}"
                 }, ensure_ascii=False))]
             einvoice_api.send_e_invoice(
-                company_id=COMPANY_ID, document_id=doc_id,
+                company_id=active_company_id(), document_id=doc_id,
                 send_e_invoice_request={"data": {"withholding_tax_causal": None}}
             )
             result = {
@@ -3170,7 +3175,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "get_invoice_status":
             doc_id = arguments["document_id"]
             response = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             d = response.data.to_dict()
             ei_status = d.get("ei_status")
@@ -3197,7 +3202,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 }, ensure_ascii=False))]
             doc_id = arguments["document_id"]
             check = issued_api.get_issued_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             check_data = check.data.to_dict()
             recipient_email = arguments.get("recipient_email") or check_data.get("entity", {}).get("email", "")
@@ -3213,7 +3218,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 "attach_pdf": True, "send_copy": False
             }}
             issued_api.schedule_email(
-                company_id=COMPANY_ID, document_id=doc_id, schedule_email_request=email_data
+                company_id=active_company_id(), document_id=doc_id, schedule_email_request=email_data
             )
             result = {
                 "success": True, "document_id": doc_id,
@@ -3233,7 +3238,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
             raw_docs, meta = fetch_all_pages(
                 received_api.list_received_documents,
-                company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
+                company_id=active_company_id(), type=doc_type, q=q, fieldset="detailed"
             )
             docs = []
             for doc in raw_docs:
@@ -3267,15 +3272,15 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             emesse_docs, emesse_meta = fetch_all_pages(
                 issued_api.list_issued_documents,
-                company_id=COMPANY_ID, type="invoice", q=q, fieldset="detailed"
+                company_id=active_company_id(), type="invoice", q=q, fieldset="detailed"
             )
             ndc_docs, ndc_meta = fetch_all_pages(
                 issued_api.list_issued_documents,
-                company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed"
+                company_id=active_company_id(), type="credit_note", q=q, fieldset="detailed"
             )
             proforma_docs, proforma_meta = fetch_all_pages(
                 issued_api.list_issued_documents,
-                company_id=COMPANY_ID, type="proforma", q=q, fieldset="detailed"
+                company_id=active_company_id(), type="proforma", q=q, fieldset="detailed"
             )
 
             totale_fatturato = totale_incassato = totale_da_incassare = totale_ndc = 0
@@ -3335,7 +3340,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             if not client_filter:
                 ricevute_docs, costi_meta = fetch_all_pages(
                     received_api.list_received_documents,
-                    company_id=COMPANY_ID, type="expense", q=q, fieldset="detailed"
+                    company_id=active_company_id(), type="expense", q=q, fieldset="detailed"
                 )
                 for doc in ricevute_docs:
                     d = doc.to_dict()
@@ -3424,7 +3429,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             raw_docs, num_meta = fetch_all_pages(
                 issued_api.list_issued_documents,
-                company_id=COMPANY_ID, type="invoice", q=q
+                company_id=active_company_id(), type="invoice", q=q
             )
             docs = [d.to_dict() for d in raw_docs]
             if not docs:
@@ -3465,13 +3470,13 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "list_cost_centers":
-            cost = fetch_cost_centers(company_id=COMPANY_ID)
-            revenue = fetch_revenue_centers(company_id=COMPANY_ID)
+            cost = fetch_cost_centers(company_id=active_company_id())
+            revenue = fetch_revenue_centers(company_id=active_company_id())
             centers = sorted(set(cost) | set(revenue))
             return [TextContent(type="text", text=json.dumps(centers, indent=2, ensure_ascii=False))]
 
         elif name == "list_payment_accounts":
-            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            accounts = fetch_payment_accounts(company_id=active_company_id())
             result = [
                 {"id": a.get("id"), "name": a.get("name"), "iban": a.get("iban"),
                  "type": a.get("type"), "virtual": a.get("virtual")}
@@ -3498,7 +3503,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 }, ensure_ascii=False))]
 
             # Validate the payment account up front so we never attach a bogus id.
-            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            accounts = fetch_payment_accounts(company_id=active_company_id())
             valid_ids = [a.get("id") for a in accounts]
             if account_id not in valid_ids:
                 return [TextContent(type="text", text=json.dumps({
@@ -3510,11 +3515,11 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             if document_type == "received":
                 resp = received_api.get_received_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             else:
                 resp = issued_api.get_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             orig = resp.data.to_dict()
             orig_payments = orig.get("payments_list") or []
@@ -3583,7 +3588,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 }, ensure_ascii=False))]
 
             # Validate the destination account up front so we never attach a bogus id.
-            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            accounts = fetch_payment_accounts(company_id=active_company_id())
             valid_ids = [a.get("id") for a in accounts]
             if to_account_id not in valid_ids:
                 return [TextContent(type="text", text=json.dumps({
@@ -3601,11 +3606,11 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             if document_type == "received":
                 resp = received_api.get_received_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             else:
                 resp = issued_api.get_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             orig_payments = resp.data.to_dict().get("payments_list") or []
 
@@ -3686,7 +3691,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     }, ensure_ascii=False))]
 
             if payment_account_id is not None:
-                accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+                accounts = fetch_payment_accounts(company_id=active_company_id())
                 valid_ids = [a.get("id") for a in accounts]
                 if payment_account_id not in valid_ids:
                     return [TextContent(type="text", text=json.dumps({
@@ -3700,11 +3705,11 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             if document_type == "received":
                 resp = received_api.get_received_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             else:
                 resp = issued_api.get_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             orig_payments = resp.data.to_dict().get("payments_list") or []
             if payment_id is None:
@@ -3791,11 +3796,11 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             if document_type == "received":
                 resp = received_api.get_received_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             else:
                 resp = issued_api.get_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             orig_payments = resp.data.to_dict().get("payments_list") or []
             new_list, deleted = _delete_payment(
@@ -3905,7 +3910,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     }, ensure_ascii=False))]
                 account_ids.add(account_id)
 
-            accounts = fetch_payment_accounts(company_id=COMPANY_ID) if account_ids else []
+            accounts = fetch_payment_accounts(company_id=active_company_id()) if account_ids else []
             valid_ids = {a.get("id") for a in accounts}
             unknown_accounts = sorted(account_ids - valid_ids)
             if unknown_accounts:
@@ -3917,11 +3922,11 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             if document_type == "received":
                 resp = received_api.get_received_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             else:
                 resp = issued_api.get_issued_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
             orig_payments = resp.data.to_dict().get("payments_list") or []
             new_list, original = _replace_payment(
@@ -3973,7 +3978,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "get_received_document":
             doc_id = arguments["document_id"]
             response = received_api.get_received_document(
-                company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
+                company_id=active_company_id(), document_id=doc_id, fieldset="detailed"
             )
             d = response.data.to_dict()
             items = []
@@ -4024,7 +4029,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
             cost_center = arguments.get("cost_center")
             if cost_center:
-                known = fetch_cost_centers(company_id=COMPANY_ID)
+                known = fetch_cost_centers(company_id=active_company_id())
                 if cost_center not in known:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
@@ -4067,7 +4072,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 body_data["attachment_token"] = arguments["attachment_token"]
 
             response = received_api.create_received_document(
-                company_id=COMPANY_ID,
+                company_id=active_company_id(),
                 create_received_document_request={"data": body_data}
             )
             d = response.data.to_dict()
@@ -4101,7 +4106,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     }, ensure_ascii=False))]
             new_cc = arguments.get("cost_center")
             if new_cc:
-                known = fetch_cost_centers(company_id=COMPANY_ID)
+                known = fetch_cost_centers(company_id=active_company_id())
                 if new_cc not in known:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
@@ -4109,7 +4114,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     }, ensure_ascii=False))]
             try:
                 orig_resp = received_api.get_received_document(
-                    company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                    company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                 )
                 orig = orig_resp.data.to_dict()
             except ApiException:
@@ -4199,7 +4204,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 data["payments_list"] = preserved
 
             response = received_api.modify_received_document(
-                company_id=COMPANY_ID, document_id=document_id,
+                company_id=active_company_id(), document_id=document_id,
                 modify_received_document_request={"data": data}
             )
             d = response.data.to_dict()
@@ -4218,7 +4223,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             document_id = arguments["document_id"]
             try:
                 received_api.delete_received_document(
-                    company_id=COMPANY_ID, document_id=document_id
+                    company_id=active_company_id(), document_id=document_id
                 )
             except ApiException as exc:
                 return [TextContent(type="text", text=json.dumps({
@@ -4288,11 +4293,11 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 original = None
                 if document_id is not None:
                     original_response = received_api.get_received_document(
-                        company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+                        company_id=active_company_id(), document_id=document_id, fieldset="detailed"
                     )
                     original = original_response.data.to_dict()
                 upload_response = received_api.upload_received_document_attachment(
-                    company_id=COMPANY_ID,
+                    company_id=active_company_id(),
                     filename=filename,
                     attachment=(filename, content),
                 )
@@ -4322,7 +4327,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     }
                     data["attachment_token"] = token
                     received_api.modify_received_document(
-                        company_id=COMPANY_ID,
+                        company_id=active_company_id(),
                         document_id=document_id,
                         modify_received_document_request={"data": data},
                     )
@@ -4351,7 +4356,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             document_id = arguments["document_id"]
             try:
                 received_api.delete_received_document_attachment(
-                    company_id=COMPANY_ID, document_id=document_id
+                    company_id=active_company_id(), document_id=document_id
                 )
             except ApiException as exc:
                 return [TextContent(type="text", text=json.dumps({
@@ -4368,7 +4373,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "list_f24":
             year = arguments.get("year")
             month = arguments.get("month")
-            raw, meta = fetch_all_pages(taxes_api.list_f24, company_id=COMPANY_ID)
+            raw, meta = fetch_all_pages(taxes_api.list_f24, company_id=active_company_id())
             rows = []
             for it in raw:
                 d = it.to_dict()
@@ -4394,7 +4399,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "get_f24":
             document_id = arguments["document_id"]
-            resp = taxes_api.get_f24(company_id=COMPANY_ID, document_id=document_id)
+            resp = taxes_api.get_f24(company_id=active_company_id(), document_id=document_id)
             return [TextContent(type="text", text=json.dumps(
                 _normalize_f24(resp.data.to_dict()), indent=2, ensure_ascii=False))]
 
@@ -4411,7 +4416,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 return [TextContent(type="text", text=json.dumps(
                     {"success": False, "error": error}, ensure_ascii=False))]
             if account_id is not None:
-                accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+                accounts = fetch_payment_accounts(company_id=active_company_id())
                 if account_id not in [a.get("id") for a in accounts]:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
@@ -4428,7 +4433,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 if arguments.get(field) is not None:
                     data[field] = arguments[field]
             resp = taxes_api.create_f24(
-                company_id=COMPANY_ID, create_f24_request={"data": data}
+                company_id=active_company_id(), create_f24_request={"data": data}
             )
             f24 = _normalize_f24(resp.data.to_dict())
             return [TextContent(type="text", text=json.dumps({
@@ -4439,7 +4444,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "modify_f24":
             document_id = arguments["document_id"]
             current_resp = taxes_api.get_f24(
-                company_id=COMPANY_ID, document_id=document_id
+                company_id=active_company_id(), document_id=document_id
             )
             current = current_resp.data.to_dict()
             due_date = arguments.get("due_date", str(current.get("due_date", ""))[:10])
@@ -4460,7 +4465,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 arguments.get("payment_account_id") is not None
                 or arguments.get("status") == "paid"
             ):
-                accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+                accounts = fetch_payment_accounts(company_id=active_company_id())
                 if account_id not in [a.get("id") for a in accounts]:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
@@ -4479,7 +4484,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
             if arguments.get("attachment_token") is not None:
                 data["attachment_token"] = arguments["attachment_token"]
             resp = taxes_api.modify_f24(
-                company_id=COMPANY_ID, document_id=document_id,
+                company_id=active_company_id(), document_id=document_id,
                 modify_f24_request={"data": data},
             )
             f24 = _normalize_f24(resp.data.to_dict())
@@ -4490,7 +4495,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "delete_f24":
             document_id = arguments["document_id"]
-            taxes_api.delete_f24(company_id=COMPANY_ID, document_id=document_id)
+            taxes_api.delete_f24(company_id=active_company_id(), document_id=document_id)
             return [TextContent(type="text", text=json.dumps({
                 "success": True, "document_id": document_id,
                 "message": f"F24 {document_id} eliminato.",
@@ -4499,7 +4504,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
         elif name == "list_receipts":
             year = arguments.get("year")
             month = arguments.get("month")
-            raw, meta = fetch_all_pages(receipts_api.list_receipts, company_id=COMPANY_ID)
+            raw, meta = fetch_all_pages(receipts_api.list_receipts, company_id=active_company_id())
             rows = []
             for it in raw:
                 d = it.to_dict()
@@ -4543,7 +4548,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                         "success": False,
                         "error": f"{label} deve essere in formato YYYY-MM-DD (ricevuto: {val})"
                     }, ensure_ascii=False))]
-            kwargs = {"company_id": COMPANY_ID, "date_from": date_from, "date_to": date_to}
+            kwargs = {"company_id": active_company_id(), "date_from": date_from, "date_to": date_to}
             if arguments.get("type") is not None:
                 kwargs["type"] = arguments["type"]
             if arguments.get("payment_account_id") is not None:
@@ -4563,7 +4568,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "get_cashbook_entry":
             entry_id = str(arguments["entry_id"])
-            resp = cashbook_api.get_cashbook_entry(company_id=COMPANY_ID, document_id=entry_id)
+            resp = cashbook_api.get_cashbook_entry(company_id=active_company_id(), document_id=entry_id)
             return [TextContent(type="text", text=json.dumps(
                 _normalize_cashbook_entry(resp.data.to_dict()), indent=2, ensure_ascii=False))]
 
@@ -4583,7 +4588,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                         "success": False,
                         "error": f"{label} deve essere in formato YYYY-MM-DD (ricevuto: {val})"
                     }, ensure_ascii=False))]
-            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            accounts = fetch_payment_accounts(company_id=active_company_id())
             valid = {a.get("id"): a for a in accounts}
             if account_id not in valid:
                 return [TextContent(type="text", text=json.dumps({
@@ -4593,7 +4598,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                              + ". Usa list_payment_accounts."
                 }, ensure_ascii=False))]
             resp = cashbook_api.list_cashbook_entries(
-                company_id=COMPANY_ID, date_from=date_from, date_to=date_to,
+                company_id=active_company_id(), date_from=date_from, date_to=date_to,
                 payment_account_id=account_id,
             )
             total_in = 0.0
@@ -4640,7 +4645,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     "success": False,
                     "error": f"date deve essere in formato YYYY-MM-DD (ricevuto: {var_date})"
                 }, ensure_ascii=False))]
-            accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+            accounts = fetch_payment_accounts(company_id=active_company_id())
             valid_ids = [a.get("id") for a in accounts]
             if account_id not in valid_ids:
                 return [TextContent(type="text", text=json.dumps({
@@ -4660,7 +4665,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     "success": False, "error": str(ve)
                 }, ensure_ascii=False))]
             resp = cashbook_api.create_cashbook_entry(
-                company_id=COMPANY_ID, create_cashbook_entry_request={"data": data}
+                company_id=active_company_id(), create_cashbook_entry_request={"data": data}
             )
             d = resp.data.to_dict()
             result = {
@@ -4672,7 +4677,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "modify_cashbook_entry":
             entry_id = str(arguments["entry_id"])
-            resp = cashbook_api.get_cashbook_entry(company_id=COMPANY_ID, document_id=entry_id)
+            resp = cashbook_api.get_cashbook_entry(company_id=active_company_id(), document_id=entry_id)
             existing = resp.data.to_dict()
             kind = _normalize_status(existing.get("kind")) or "cashbook"
             if kind != "cashbook":
@@ -4714,7 +4719,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                 entry_type = arguments["type"]
                 amount = arguments["amount"]
                 account_id = arguments["payment_account_id"]
-                accounts = fetch_payment_accounts(company_id=COMPANY_ID)
+                accounts = fetch_payment_accounts(company_id=active_company_id())
                 if account_id not in [a.get("id") for a in accounts]:
                     return [TextContent(type="text", text=json.dumps({
                         "success": False,
@@ -4745,7 +4750,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                     "success": False, "error": str(ve)
                 }, ensure_ascii=False))]
             upd = cashbook_api.modify_cashbook_entry(
-                company_id=COMPANY_ID, document_id=entry_id,
+                company_id=active_company_id(), document_id=entry_id,
                 modify_cashbook_entry_request={"data": data},
             )
             d = upd.data.to_dict()
@@ -4758,7 +4763,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "delete_cashbook_entry":
             entry_id = str(arguments["entry_id"])
-            resp = cashbook_api.get_cashbook_entry(company_id=COMPANY_ID, document_id=entry_id)
+            resp = cashbook_api.get_cashbook_entry(company_id=active_company_id(), document_id=entry_id)
             existing = resp.data.to_dict()
             kind = _normalize_status(existing.get("kind")) or "cashbook"
             if kind != "cashbook":
@@ -4768,7 +4773,7 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                              f"kind={kind}. Gestiscila dal suo documento per non desincronizzare "
                              f"la contabilità."
                 }, ensure_ascii=False))]
-            cashbook_api.delete_cashbook_entry(company_id=COMPANY_ID, document_id=entry_id)
+            cashbook_api.delete_cashbook_entry(company_id=active_company_id(), document_id=entry_id)
             return [TextContent(type="text", text=json.dumps({
                 "success": True, "entry_id": entry_id,
                 "message": f"Voce di prima nota {entry_id} eliminata."

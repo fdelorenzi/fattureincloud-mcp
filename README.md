@@ -133,7 +133,7 @@ Restart your MCP client after editing the config.
 
 `http_server.py` serves the same tools over MCP Streamable HTTP from one shared
 deployment. The server holds no FIC credentials: each person sends their own
-token as `Authorization: Bearer …`. Deployment guide for every platform:
+token as `Authorization: Bearer …`, and the company is in the URL (`/mcp/c/<company id>`). Deployment guide for every platform:
 [`docs/DEPLOY.md`](docs/DEPLOY.md).
 
 ## Configuration
