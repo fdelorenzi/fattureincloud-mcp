@@ -80,6 +80,7 @@ The server reads only these environment variables:
 | `HOST` | no | `::` | Bind address. `::` is dual-stack (IPv4 and IPv6). Set `0.0.0.0` only if the platform has no IPv6 at all and startup fails (see [Troubleshooting](#15-troubleshooting)). |
 | `FIC_SENDER_EMAIL` | no | empty | Sender address for the `send_email` tool. Without it, that tool returns an error and everything else works. |
 | `FIC_TOOL_WORKERS` | no | `16` | Threads that run tool calls. Each token is also limited to 4 concurrent tool calls; calls still queued after 30 s are dropped. |
+| `FIC_ATTACHMENT_ORIGINS` | no | empty | Comma-separated origins (`scheme://host:port`) that `file_url` may fetch from even though they are private, such as the deployment's own document store (`http://minio:9000`). Every other `file_url` must be public HTTPS on port 443. |
 | `FIC_CACHE_DISABLED` | no | `1` (set in the image) | Keep at `1` so no financial data is stored at rest. See [§14](#cache). |
 | `FIC_ACCESS_TOKEN` | **must not be set** | — | The server refuses to start if it is present, because the remote server must not hold a token. |
 

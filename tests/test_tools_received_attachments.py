@@ -341,3 +341,36 @@ def test_remote_mode_refuses_file_path_but_accepts_file_url(server_module, monke
     assert accepted["success"] is True
     assert upload.call_count == 1
     assert upload.call_args.kwargs["attachment"] == ("a.pdf", b"%PDF-url")
+
+
+def test_fetch_reaches_only_the_trusted_private_origin_by_its_own_name(server_module, monkeypatch):
+    import http.server
+    import threading
+
+    seen = {}
+
+    class Store(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen["host"], seen["path"] = self.headers["Host"], self.path
+            self.send_response(200)
+            self.send_header("Content-Length", "11")
+            self.end_headers()
+            self.wfile.write(b"%PDF-bucket")
+
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Store)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_port}/books/a.pdf?X-Amz-Signature=abc"
+    try:
+        with pytest.raises(ValueError):
+            server_module._fetch_attachment(url)
+        monkeypatch.setattr(server_module, "TRUSTED_ATTACHMENT_ORIGINS",
+                            {server_module._origin(f"http://127.0.0.1:{httpd.server_port}")})
+        assert server_module._fetch_attachment(url) == b"%PDF-bucket"
+        assert seen == {"host": f"127.0.0.1:{httpd.server_port}", "path": "/books/a.pdf?X-Amz-Signature=abc"}
+        with pytest.raises(ValueError):
+            server_module._fetch_attachment(f"http://127.0.0.1:{httpd.server_port + 1}/a.pdf")
+    finally:
+        httpd.shutdown()
