@@ -110,12 +110,25 @@ def _is_public_ip(ip) -> bool:
     return ip.is_global and not ip.is_multicast
 
 
+def _origin(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    return f"{parts.scheme}://{(parts.hostname or '').lower()}:{port}"
+
+
+TRUSTED_ATTACHMENT_ORIGINS = {
+    _origin(o.strip()) for o in os.getenv("FIC_ATTACHMENT_ORIGINS", "").split(",") if o.strip()
+}
+
+
 def _fetch_attachment(url: str) -> bytes:
-    """Download an https URL for upload to FIC, refusing any non-public target (SSRF).
+    """Download a URL for upload to FIC, refusing any non-public target (SSRF).
 
     Every hop is resolved, every address checked, and the connection goes to the
     checked address (certificate verified against the hostname), so a DNS answer
     that changes between check and connect cannot reach an internal host.
+    The only exception is an origin the operator lists in FIC_ATTACHMENT_ORIGINS,
+    such as the deployment's own document store, reached as named.
     shortcut: connects directly and ignores HTTPS_PROXY, add proxy support if a deployment needs egress through one.
     """
     deadline = time.monotonic() + ATTACHMENT_FETCH_SECONDS
@@ -125,23 +138,31 @@ def _fetch_attachment(url: str) -> bytes:
             port = parts.port
         except ValueError:
             port = -1
-        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
-                or parts.password is not None or port not in (None, 443)):
-            raise ValueError("file_url deve essere un URL https:// sulla porta 443, senza credenziali.")
         host = parts.hostname
-        try:
-            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        except (socket.gaierror, UnicodeError):
-            raise ValueError(f"Host non risolvibile: {host}")
-        ips = [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
-        if not ips or not all(_is_public_ip(ip) for ip in ips):
-            raise ValueError(f"file_url punta a un indirizzo non pubblico: {host}")
-        pool = urllib3.HTTPSConnectionPool(
-            str(ips[0]), 443, server_hostname=host, assert_hostname=host,
-            cert_reqs="CERT_REQUIRED", ca_certs=certifi.where(),
-            timeout=urllib3.Timeout(connect=10, read=30), retries=False, maxsize=1)
+        host_header = host
+        if port != -1 and host and parts.username is None and parts.password is None \
+                and _origin(url) in TRUSTED_ATTACHMENT_ORIGINS:
+            host_header = parts.netloc
+            tls = {"cert_reqs": "CERT_REQUIRED", "ca_certs": certifi.where()} if parts.scheme == "https" else {}
+            pool = urllib3.connection_from_url(
+                url, timeout=urllib3.Timeout(connect=10, read=30), retries=False, maxsize=1, **tls)
+        else:
+            if (parts.scheme != "https" or not host or parts.username is not None
+                    or parts.password is not None or port not in (None, 443)):
+                raise ValueError("file_url deve essere un URL https:// sulla porta 443, senza credenziali.")
+            try:
+                infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            except (socket.gaierror, UnicodeError):
+                raise ValueError(f"Host non risolvibile: {host}")
+            ips = [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
+            if not ips or not all(_is_public_ip(ip) for ip in ips):
+                raise ValueError(f"file_url punta a un indirizzo non pubblico: {host}")
+            pool = urllib3.HTTPSConnectionPool(
+                str(ips[0]), 443, server_hostname=host, assert_hostname=host,
+                cert_reqs="CERT_REQUIRED", ca_certs=certifi.where(),
+                timeout=urllib3.Timeout(connect=10, read=30), retries=False, maxsize=1)
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        resp = pool.urlopen("GET", target, headers={"Host": host, "User-Agent": "fattureincloud-mcp",
+        resp = pool.urlopen("GET", target, headers={"Host": host_header, "User-Agent": "fattureincloud-mcp",
                                                     "Accept-Encoding": "identity"},
                             redirect=False, preload_content=False, assert_same_host=False)
         try:
@@ -1966,7 +1987,7 @@ def _all_tools():
                 "properties": {
                     "document_id": {"type": "integer", "description": "ID del documento ricevuto a cui associare subito il file (opzionale)"},
                     "file_path": {"type": "string", "description": "Percorso locale assoluto del file da caricare. Solo server locale; in alternativa a file_url."},
-                    "file_url": {"type": "string", "description": "URL https pubblico da cui scaricare il file (max 20 MiB). In alternativa a file_path; l'unica opzione sul server remoto."},
+                    "file_url": {"type": "string", "description": "URL https pubblico da cui scaricare il file (max 20 MiB), oppure un link temporaneo dello spazio documenti della deployment. In alternativa a file_path; l'unica opzione sul server remoto."},
                     "filename": {"type": "string", "description": "Nome file da mostrare in FattureInCloud (opzionale; default: nome del file nel percorso o nell'URL)"}
                 }
             },
