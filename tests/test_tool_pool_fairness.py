@@ -113,8 +113,8 @@ def test_rate_limit_sleep_is_capped(server, monkeypatch):
 
 def test_irreversible_sends_are_annotated_destructive(server):
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
-    assert tools["send_to_sdi"].annotations.destructiveHint is True
-    assert tools["send_email"].annotations.destructiveHint is True
+    assert tools["send_to_sdi"].annotations.destructive_hint is True
+    assert tools["send_email"].annotations.destructive_hint is True
 
 
 def test_remote_tool_error_log_omits_fic_response_body(server, monkeypatch, capsys):

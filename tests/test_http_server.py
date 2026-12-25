@@ -87,8 +87,20 @@ class FakeFic:
             await asyncio.sleep(0.05)  # widen the window for concurrent requests
             return JSONResponse({"data": {"id": company, "name": VALID_TOKENS[token]}})
 
+        self.pending = []
+
+        async def pending(request):
+            q = request.query_params
+            assert q["sort"] == "-id"
+            rows = sorted((d for d in self.pending if d["type"] == q["type"]),
+                          key=lambda d: -d["id"])
+            size, page = int(q["per_page"]), int(q["page"])
+            return JSONResponse({"data": rows[(page - 1) * size:page * size], "current_page": page,
+                                 "last_page": max(1, -(-len(rows) // size))})
+
         self.app = Starlette(routes=[
             Route("/c/{company_id:int}/company/info", company_info),
+            Route("/c/{company_id:int}/received_documents/pending", pending),
             Route("/{rest:path}", record_any, methods=["GET", "POST", "PUT", "DELETE"]),
         ])
 
@@ -123,7 +135,7 @@ def mcp_url(http_server):
 async def _call(url, token, tool, args=None):
     async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"},
                                  timeout=30) as client:
-        async with streamable_http_client(url, http_client=client) as (read, write, _):
+        async with streamable_http_client(url, http_client=client) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 result = await session.call_tool(tool, args or {})
@@ -215,7 +227,7 @@ def test_dns_rebinding_protection_rejects_unknown_host(http_server):
 def test_mcp_session_lists_tools(mcp_url):
     async def run():
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN_A}"}) as c:
-            async with streamable_http_client(mcp_url, http_client=c) as (read, write, _):
+            async with streamable_http_client(mcp_url, http_client=c) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     return [t.name for t in (await session.list_tools()).tools]
@@ -324,7 +336,7 @@ def test_forwarded_for_ignored_when_no_trusted_proxy(http_server):
 def test_upload_tool_is_offered_remotely_for_urls(mcp_url):
     async def run():
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN_A}"}) as c:
-            async with streamable_http_client(mcp_url, http_client=c) as (read, write, _):
+            async with streamable_http_client(mcp_url, http_client=c) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     return [t.name for t in (await session.list_tools()).tools]
@@ -449,3 +461,32 @@ def test_rate_limit_groups_an_ipv6_client_by_its_64(http_server):
     with _Served(http_server.create_app(trusted_proxy_hops=1)) as served:
         statuses = _flood(served.url + MCP_PATH, lambda i: f"2001:db8:1:2::{i + 1:x}")
     assert statuses[-1] == 429
+
+
+def test_new_inbox_documents_are_polled_as_events_once_each(mcp_url, fic):
+    def rpc(method, params):
+        r = httpx.post(mcp_url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                       headers={"Authorization": f"Bearer {TOKEN_A}",
+                                "Accept": "application/json, text/event-stream"})
+        return r.json()
+
+    name = "received_document.arrived"
+    fic.pending = [{"id": 7, "type": "agyo", "subject": "old"}]
+    listed = rpc("events/list", {})["result"]["events"]
+    assert [e["name"] for e in listed] == [name] and "supplier" in listed[0]["payloadSchema"]["properties"]
+    start = rpc("events/poll", {"name": name, "cursor": None})["result"]
+    assert start["events"] == []
+    fic.pending += [{"id": 9 + i, "type": "agyo", "subject": f"Fattura {i}", "supplier_name": "Acme"}
+                    for i in range(120)]
+    fic.pending += [{"id": 8, "type": "browser", "subject": "Scontrino"}]
+    polled = rpc("events/poll", {"name": name, "cursor": start["cursor"]})["result"]
+    assert [e["data"]["id"] for e in polled["events"]] == list(range(8, 129))
+    assert polled["events"][1]["data"]["supplier"] == "Acme" and polled["events"][0]["timestamp"]
+    assert rpc("events/poll", {"name": name, "cursor": polled["cursor"]})["result"]["events"] == []
+    fic.pending += [{"id": 3, "type": "mail", "subject": "late mail"}]
+    later = rpc("events/poll", {"name": name, "cursor": polled["cursor"]})["result"]["events"]
+    assert [e["data"]["id"] for e in later] == [3]
+    assert rpc("events/poll", {"name": "invoice.paid"})["error"]["message"] == "unknown event invoice.paid"
+    fic.pending += [{"id": 200, "type": "agyo", "currency": "not a currency"}]
+    failed = rpc("events/poll", {"name": name, "cursor": polled["cursor"]})["error"]["message"]
+    assert failed.startswith("ValidationError")

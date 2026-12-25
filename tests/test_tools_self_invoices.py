@@ -233,7 +233,7 @@ def test_create_self_supplier_invoice_rejects_bad_related_date(server_module):
 def test_self_supplier_invoice_schema_requires_fiscal_xml_fields(server_module):
     tools = asyncio.run(server_module.list_tools())
     tool = next(t for t in tools if t.name == "create_self_supplier_invoice")
-    schema = tool.inputSchema
+    schema = tool.input_schema
 
     assert {"e_invoice_type", "related_documents"} <= set(schema["required"])
     assert schema["properties"]["e_invoice_type"]["enum"] == [
@@ -747,7 +747,7 @@ def test_string_booleans_are_coerced(server_module):
     assert json.loads(out[0].text)["after"]["revenue_detect"] is False
     modify.assert_not_called()
     bad = asyncio.run(server.validated_call_tool("update_document", {"document_id": 600, "revenue_detect": "no"}))
-    assert bad.isError and "not of type 'boolean'" in bad.content[0].text
+    assert bad.is_error and "not of type 'boolean'" in bad.content[0].text
 
 
 def test_received_payment_edit_keeps_self_invoice_type(server_module):

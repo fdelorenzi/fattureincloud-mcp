@@ -363,9 +363,9 @@ def test_verify_names_each_line_mismatch(server, key, value, field):
 
 def test_new_tools_are_listed_and_the_gates_are_read_only(server):
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
-    assert tools["find_billed_cards"].annotations.readOnlyHint is True
-    assert tools["verify_invoice"].annotations.readOnlyHint is True
-    props = tools["create_invoice"].inputSchema["properties"]
+    assert tools["find_billed_cards"].annotations.read_only_hint is True
+    assert tools["verify_invoice"].annotations.read_only_hint is True
+    props = tools["create_invoice"].input_schema["properties"]
     assert {"language", "subject", "e_invoice", "expected_net", "expected_gross"} <= set(props)
     manifest = {t["name"] for t in json.load(open("manifest.json"))["tools"]}
     assert {"find_billed_cards", "verify_invoice"} <= manifest
