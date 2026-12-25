@@ -472,14 +472,21 @@ def test_new_inbox_documents_are_polled_as_events_once_each(mcp_url, fic):
 
     name = "received_document.arrived"
     fic.pending = [{"id": 7, "type": "agyo", "subject": "old"}]
-    listed = {e["name"]: e for e in rpc("events/list", {})["result"]["events"]}
-    assert "supplier" in listed[name]["payloadSchema"]["properties"]
+    listed = rpc("events/list", {})["result"]["events"]
+    assert [e["name"] for e in listed] == [name] and "supplier" in listed[0]["payloadSchema"]["properties"]
     start = rpc("events/poll", {"name": name, "cursor": None})["result"]
-    assert start["events"] == [] and start["cursor"] == "7"
-    fic.pending += [{"id": 9 + i, "type": t, "subject": f"Fattura {i}", "supplier_name": "Acme"}
-                    for i, t in enumerate(["agyo"] * 25 + ["mail"])]
+    assert start["events"] == []
+    fic.pending += [{"id": 9 + i, "type": "agyo", "subject": f"Fattura {i}", "supplier_name": "Acme"}
+                    for i in range(120)]
+    fic.pending += [{"id": 8, "type": "browser", "subject": "Scontrino"}]
     polled = rpc("events/poll", {"name": name, "cursor": start["cursor"]})["result"]
-    assert [e["data"]["id"] for e in polled["events"]] == list(range(9, 35))
-    assert polled["events"][0]["data"]["supplier"] == "Acme" and polled["events"][0]["timestamp"]
+    assert [e["data"]["id"] for e in polled["events"]] == list(range(8, 129))
+    assert polled["events"][1]["data"]["supplier"] == "Acme" and polled["events"][0]["timestamp"]
     assert rpc("events/poll", {"name": name, "cursor": polled["cursor"]})["result"]["events"] == []
+    fic.pending += [{"id": 3, "type": "mail", "subject": "late mail"}]
+    later = rpc("events/poll", {"name": name, "cursor": polled["cursor"]})["result"]["events"]
+    assert [e["data"]["id"] for e in later] == [3]
     assert rpc("events/poll", {"name": "invoice.paid"})["error"]["message"] == "unknown event invoice.paid"
+    fic.pending += [{"id": 200, "type": "agyo", "currency": "not a currency"}]
+    failed = rpc("events/poll", {"name": name, "cursor": polled["cursor"]})["error"]["message"]
+    assert failed.startswith("ValidationError")

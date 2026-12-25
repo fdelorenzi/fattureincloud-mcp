@@ -2202,7 +2202,7 @@ async def validated_call_tool(name: str, arguments: dict):
             jsonschema.validate(instance=arguments, schema=tool.input_schema)
         except jsonschema.ValidationError as e:
             return CallToolResult(content=[TextContent(type="text", text=f"Input validation error: {e.message}")],
-                                  isError=True)
+                                  is_error=True)
     return await call_tool(name, arguments)
 
 
@@ -4813,61 +4813,34 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
 
 # MCP Events (io.modelcontextprotocol/events), poll delivery. FIC allows 40,000
-# requests a month per company, so a subscription polls every 15 minutes: one
-# list call per document type, about 2,900 calls a month each.
+# requests a month per company; an idle poll costs one list call per inbox source,
+# so polling every 15 minutes costs about 8,600 calls a month.
 EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 EVENT_POLL_MS = 15 * 60 * 1000
-EVENT_PAGE_SIZE = 20
-
-
-def _payload_schema(**extra) -> dict:
-    fields = {"title": "string", "id": "integer", "supplier": "string", "date": "string",
-              "total": "number", **extra}
-    return {"type": "object", "properties": {k: {"type": t} for k, t in fields.items()}}
-
-
-def _pending_event(d) -> dict:
-    return {
-        "title": d.subject or d.filename or f"Documento in arrivo {d.id}",
-        "id": d.id, "source": d.type.value if d.type else None,
-        "supplier": d.supplier_name, "date": str(d.var_date or ""),
-        "total": d.amount_gross,
-    }
-
-
-def _received_event(d) -> dict:
-    supplier = d.entity.name if d.entity else None
-    return {
-        "title": f"{supplier or 'Fornitore'}: {d.description or d.invoice_number or d.id}",
-        "id": d.id, "type": d.type.value if d.type else None, "supplier": supplier,
-        "number": d.invoice_number, "date": str(d.var_date or ""), "total": d.amount_gross,
-    }
-
-
-EVENTS = {
-    "received_document.arrived": {
-        "description": "A supplier document reached the FIC inbox (SDI e-invoice or e-mail) "
-                       "and waits to be registered",
-        "list": received_api.list_pending_received_documents,
-        "types": ("agyo", "mail"),
-        "data": _pending_event,
-        "payloadSchema": _payload_schema(source="string"),
-    },
-    "received_document.created": {
-        "description": "A purchase invoice was registered in FIC",
-        "list": received_api.list_received_documents,
-        "types": ("expense",),
-        "data": _received_event,
-        "payloadSchema": _payload_schema(type="string", number="string"),
-    },
+ARRIVED = {
+    "name": "received_document.arrived",
+    "description": "A supplier document reached the FIC inbox, from SDI, by e-mail or "
+                   "uploaded in the FIC web app, and waits to be registered",
+    "delivery": ["poll"],
+    "inputSchema": {"type": "object"},
+    "payloadSchema": {"type": "object", "properties": {
+        "title": {"type": "string"}, "id": {"type": "integer"}, "source": {"type": "string"},
+        "supplier": {"type": "string"}, "date": {"type": "string"}, "total": {"type": "number"},
+    }},
 }
+INBOX_SOURCES = tuple(t.value for t in fic.PendingReceivedDocumentType)
 
 
-def _newer_than(list_fn, doc_type: str, floor: int) -> list:
+def _inbox_page(source: str, page: int, per_page: int = 100):
+    return _list_page(received_api.list_pending_received_documents,
+                      company_id=active_company_id(), type=source, sort="-id",
+                      page=page, per_page=per_page)
+
+
+def _inbox_newer_than(source: str, floor: int) -> list:
     found, page = [], 1
     while True:
-        resp = _list_page(list_fn, company_id=active_company_id(), type=doc_type,
-                          sort="-id", page=page, per_page=EVENT_PAGE_SIZE)
+        resp = _inbox_page(source, page)
         rows = resp.data or []
         fresh = [d for d in rows if d.id > floor]
         found.extend(fresh)
@@ -4876,24 +4849,41 @@ def _newer_than(list_fn, doc_type: str, floor: int) -> list:
         page += 1
 
 
-def poll_event(name: str, cursor: str | None) -> dict:
-    spec = EVENTS[name]
-    list_fn = spec["list"]
+def _arrived(d) -> dict:
+    return {
+        "title": d.subject or d.filename or f"Documento in arrivo {d.id}",
+        "id": d.id, "source": d.type.value if d.type else None,
+        "supplier": d.supplier_name, "date": str(d.var_date or ""), "total": d.amount_gross,
+    }
+
+
+def poll_inbox(cursor: dict | None) -> dict:
     if cursor is None:
-        newest = [d.id for t in spec["types"]
-                  for d in (_list_page(list_fn, company_id=active_company_id(), type=t,
-                                       sort="-id", page=1, per_page=1).data or [])]
-        return {"events": [], "cursor": str(max(newest, default=0)), "nextPollMs": EVENT_POLL_MS}
-    floor = int(cursor)
-    docs = sorted((d for t in spec["types"] for d in _newer_than(list_fn, t, floor)),
-                  key=lambda d: d.id)
+        marks = {s: max((d.id for d in _inbox_page(s, 1, 1).data or []), default=0)
+                 for s in INBOX_SOURCES}
+        return {"events": [], "cursor": json.dumps(marks), "nextPollMs": EVENT_POLL_MS}
+    fresh = {s: _inbox_newer_than(s, cursor.get(s, 0)) for s in INBOX_SOURCES}
+    marks = {s: max([d.id for d in docs], default=cursor.get(s, 0)) for s, docs in fresh.items()}
     seen_at = datetime.now().astimezone().isoformat(timespec="seconds")
     return {
-        "events": [{"eventId": str(d.id), "name": name, "timestamp": seen_at,
-                    "data": spec["data"](d)} for d in docs],
-        "cursor": str(max((d.id for d in docs), default=floor)),
+        "events": [{"eventId": str(d.id), "name": ARRIVED["name"], "timestamp": seen_at,
+                    "data": _arrived(d)}
+                   for d in sorted((d for docs in fresh.values() for d in docs), key=lambda d: d.id)],
+        "cursor": json.dumps(marks),
         "nextPollMs": EVENT_POLL_MS,
     }
+
+
+def _inbox_cursor(raw: str | None) -> dict | None:
+    if raw is None:
+        return None
+    try:
+        marks = json.loads(raw)
+    except ValueError:
+        marks = None
+    if not isinstance(marks, dict) or not all(isinstance(v, int) for v in marks.values()):
+        raise MCPError(INVALID_PARAMS, f"invalid cursor {raw}")
+    return marks
 
 
 class EventPollParams(RequestParams):
@@ -4903,24 +4893,23 @@ class EventPollParams(RequestParams):
 
 
 async def _list_events(_ctx, _params) -> dict:
-    return {"events": [
-        {"name": name, "description": spec["description"], "delivery": ["poll"],
-         "inputSchema": {"type": "object"}, "payloadSchema": spec["payloadSchema"]}
-        for name, spec in EVENTS.items()
-    ]}
+    return {"events": [ARRIVED]}
 
 
 async def _poll_events(_ctx, params: EventPollParams) -> dict:
-    if params.name not in EVENTS:
+    if params.name != ARRIVED["name"]:
         raise MCPError(INVALID_PARAMS, f"unknown event {params.name}")
-    if params.cursor is not None and not params.cursor.isdigit():
-        raise MCPError(INVALID_PARAMS, f"invalid cursor {params.cursor}")
+    cursor = _inbox_cursor(params.cursor)
     ctx = contextvars.copy_context()
     try:
         return await asyncio.get_running_loop().run_in_executor(
-            _TOOL_EXECUTOR, ctx.run, poll_event, params.name, params.cursor)
+            _TOOL_EXECUTOR, ctx.run, poll_inbox, cursor)
     except ApiException as e:
+        print(f"events/poll failed: FIC {e.status}", file=sys.stderr)
         raise MCPError(INTERNAL_ERROR, f"FIC {e.status}: {e.reason}") from e
+    except Exception as e:
+        print(f"events/poll failed: {type(e).__name__}", file=sys.stderr)
+        raise MCPError(INTERNAL_ERROR, f"{type(e).__name__}: {e}") from e
 
 
 async def _on_list_tools(_ctx, _params) -> ListToolsResult:
