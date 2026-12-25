@@ -4813,8 +4813,9 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
 
 
 # MCP Events (io.modelcontextprotocol/events), poll delivery. FIC allows 40,000
-# requests a month per company; an idle poll costs one list call per inbox source,
-# so polling every 15 minutes costs about 8,600 calls a month.
+# requests a month per company (developers.fattureincloud.it/docs/basics/limits-and-quotas);
+# an idle poll costs one list call per inbox source, so polling every 15 minutes
+# costs about 8,600 calls a month.
 EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 EVENT_POLL_MS = 15 * 60 * 1000
 ARRIVED = {
@@ -4904,12 +4905,13 @@ async def _poll_events(_ctx, params: EventPollParams) -> dict:
     try:
         return await asyncio.get_running_loop().run_in_executor(
             _TOOL_EXECUTOR, ctx.run, poll_inbox, cursor)
-    except ApiException as e:
-        print(f"events/poll failed: FIC {e.status}", file=sys.stderr)
-        raise MCPError(INTERNAL_ERROR, f"FIC {e.status}: {e.reason}") from e
     except Exception as e:
-        print(f"events/poll failed: {type(e).__name__}", file=sys.stderr)
-        raise MCPError(INTERNAL_ERROR, f"{type(e).__name__}: {e}") from e
+        status = getattr(e, "status", "") or ""
+        print(f"events/poll failed: {type(e).__name__} {status}\n"
+              f"{''.join(traceback.format_tb(e.__traceback__))}", file=sys.stderr)
+        detail = (f"FIC {e.status}: {e.reason} {e.body or ''}" if isinstance(e, ApiException)
+                  else f"{type(e).__name__}: {e}")
+        raise MCPError(INTERNAL_ERROR, detail.strip()) from e
 
 
 async def _on_list_tools(_ctx, _params) -> ListToolsResult:
