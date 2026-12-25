@@ -71,7 +71,7 @@ def _run(server, arguments):
 
 def test_schema_declares_vat_id_preview_and_rejects_unknown_item_fields(server_module):
     tools = asyncio.run(server_module.list_tools())
-    schema = next(tool for tool in tools if tool.name == "update_document").inputSchema
+    schema = next(tool for tool in tools if tool.name == "update_document").input_schema
     assert schema["properties"]["preview"]["type"] == "boolean"
     assert schema["properties"]["items"]["items"]["additionalProperties"] is False
     assert schema["properties"]["items"]["items"]["properties"]["vat_id"]["type"] == "integer"

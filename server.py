@@ -45,7 +45,10 @@ from fattureincloud_python_sdk.api.receipts_api import ReceiptsApi
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, Tool, TextContent, ToolAnnotations
+from mcp.shared.exceptions import MCPError
+from mcp.types import (CallToolResult, INTERNAL_ERROR, INVALID_PARAMS, ListToolsResult,
+                       RequestParams, Tool, TextContent, ToolAnnotations)
+from pydantic import ConfigDict
 import jsonschema
 
 import auth
@@ -214,8 +217,6 @@ cashbook_api = CashbookApi(api_client)
 suppliers_api = SuppliersApi(api_client)
 taxes_api = TaxesApi(api_client)
 receipts_api = ReceiptsApi(api_client)
-
-app = Server("fattureincloud")
 
 
 def get_total_from_doc(d):
@@ -1314,7 +1315,6 @@ def build_issued_document(doc_type, client_id, items_data, date_str, payment_day
     return result, None
 
 
-@app.list_tools()
 async def list_tools():
     return _all_tools()
 
@@ -2193,14 +2193,13 @@ _TOOLS_BY_NAME = {tool.name: tool for tool in _all_tools()}
 
 # Some clients send booleans as the strings "true"/"false": the SDK's own check would
 # reject them, so validate here after coercing.
-@app.call_tool(validate_input=False)
 async def validated_call_tool(name: str, arguments: dict):
     arguments = arguments or {}
     tool = _TOOLS_BY_NAME.get(name)
     if tool:
-        arguments = _coerce_bools(arguments, tool.inputSchema)
+        arguments = _coerce_bools(arguments, tool.input_schema)
         try:
-            jsonschema.validate(instance=arguments, schema=tool.inputSchema)
+            jsonschema.validate(instance=arguments, schema=tool.input_schema)
         except jsonschema.ValidationError as e:
             return CallToolResult(content=[TextContent(type="text", text=f"Input validation error: {e.message}")],
                                   isError=True)
@@ -4811,6 +4810,123 @@ def _call_tool_sync(name: str, arguments: dict) -> list[TextContent]:
                   file=sys.stderr)
             return [TextContent(type="text", text=f"Errore: {str(e)}")]
         return [TextContent(type="text", text=f"Errore: {str(e)}\n{traceback.format_exc()}")]
+
+
+# MCP Events (io.modelcontextprotocol/events), poll delivery. FIC allows 40,000
+# requests a month per company, so a subscription polls every 15 minutes: one
+# list call per document type, about 2,900 calls a month each.
+EVENTS_EXTENSION = "io.modelcontextprotocol/events"
+EVENT_POLL_MS = 15 * 60 * 1000
+EVENT_PAGE_SIZE = 20
+
+
+def _pending_event(d) -> dict:
+    return {
+        "title": d.subject or d.filename or f"Documento in arrivo {d.id}",
+        "id": d.id, "source": d.type.value if d.type else None,
+        "supplier": d.supplier_name, "date": str(d.var_date or ""),
+        "total": d.amount_gross,
+    }
+
+
+def _received_event(d) -> dict:
+    supplier = d.entity.name if d.entity else None
+    return {
+        "title": f"{supplier or 'Fornitore'}: {d.description or d.invoice_number or d.id}",
+        "id": d.id, "type": d.type.value if d.type else None, "supplier": supplier,
+        "number": d.invoice_number, "date": str(d.var_date or ""), "total": d.amount_gross,
+    }
+
+
+EVENTS = {
+    "received_document.arrived": {
+        "description": "A supplier document reached the FIC inbox (SDI e-invoice or e-mail) "
+                       "and waits to be registered",
+        "list": received_api.list_pending_received_documents,
+        "types": ("agyo", "mail"),
+        "data": _pending_event,
+    },
+    "received_document.created": {
+        "description": "A purchase invoice was registered in FIC",
+        "list": received_api.list_received_documents,
+        "types": ("expense",),
+        "data": _received_event,
+    },
+}
+
+
+def _newer_than(list_fn, doc_type: str, floor: int) -> list:
+    found, page = [], 1
+    while True:
+        resp = _list_page(list_fn, company_id=active_company_id(), type=doc_type,
+                          sort="-id", page=page, per_page=EVENT_PAGE_SIZE)
+        rows = resp.data or []
+        fresh = [d for d in rows if d.id > floor]
+        found.extend(fresh)
+        if len(fresh) < len(rows) or page >= (resp.last_page or 1):
+            return found
+        page += 1
+
+
+def poll_event(name: str, cursor: str | None) -> dict:
+    spec = EVENTS[name]
+    list_fn = spec["list"]
+    if cursor is None:
+        newest = [d.id for t in spec["types"]
+                  for d in (_list_page(list_fn, company_id=active_company_id(), type=t,
+                                       sort="-id", page=1, per_page=1).data or [])]
+        return {"events": [], "cursor": str(max(newest, default=0)), "nextPollMs": EVENT_POLL_MS}
+    floor = int(cursor)
+    docs = sorted((d for t in spec["types"] for d in _newer_than(list_fn, t, floor)),
+                  key=lambda d: d.id)
+    return {
+        "events": [{"eventId": f"{name}:{d.id}", "name": name, "data": spec["data"](d)}
+                   for d in docs],
+        "cursor": str(max((d.id for d in docs), default=floor)),
+        "nextPollMs": EVENT_POLL_MS,
+    }
+
+
+class EventPollParams(RequestParams):
+    model_config = ConfigDict(extra="allow")
+    name: str
+    cursor: str | None = None
+
+
+async def _list_events(_ctx, _params) -> dict:
+    return {"events": [
+        {"name": name, "description": spec["description"], "delivery": ["poll"],
+         "inputSchema": {"type": "object"}}
+        for name, spec in EVENTS.items()
+    ]}
+
+
+async def _poll_events(_ctx, params: EventPollParams) -> dict:
+    if params.name not in EVENTS:
+        raise MCPError(INVALID_PARAMS, f"unknown event {params.name}")
+    if params.cursor is not None and not params.cursor.isdigit():
+        raise MCPError(INVALID_PARAMS, f"invalid cursor {params.cursor}")
+    ctx = contextvars.copy_context()
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            _TOOL_EXECUTOR, ctx.run, poll_event, params.name, params.cursor)
+    except ApiException as e:
+        raise MCPError(INTERNAL_ERROR, f"FIC {e.status}: {e.reason}") from e
+
+
+async def _on_list_tools(_ctx, _params) -> ListToolsResult:
+    return ListToolsResult(tools=await list_tools())
+
+
+async def _on_call_tool(_ctx, params) -> CallToolResult:
+    out = await validated_call_tool(params.name, params.arguments)
+    return out if isinstance(out, CallToolResult) else CallToolResult(content=out)
+
+
+app = Server("fattureincloud", on_list_tools=_on_list_tools, on_call_tool=_on_call_tool)
+app.extensions[EVENTS_EXTENSION] = {}
+app.add_request_handler("events/list", RequestParams, _list_events)
+app.add_request_handler("events/poll", EventPollParams, _poll_events)
 
 
 async def main():

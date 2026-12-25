@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- NEW: the server publishes MCP events (`io.modelcontextprotocol/events`, poll delivery) so a client can react to new documents without asking for them: `received_document.arrived` (a supplier document reached the FIC inbox, as an SDI e-invoice or by e-mail) and `received_document.created` (a purchase invoice was registered). `events/poll` with `cursor: null` returns the current position; later polls return each new document once, oldest first. The server asks clients to poll every 15 minutes, because FIC allows 40,000 requests a month per company.
+- CHANGE: requires the MCP Python SDK 2.4.0 and Python 3.11 or newer. The SDK's own types now read with snake_case attributes (`tool.input_schema`, `annotations.read_only_hint`, `result.is_error`); code that patches the server's tools must use those names.
 - NEW: `FIC_ATTACHMENT_ORIGINS` lets `file_url` fetch from origins the operator trusts even though they are private, such as the deployment's own S3/MinIO document store (a presigned link). Those origins are reached by their own name and port, with the same size, time and redirect limits; every other URL keeps the public-HTTPS-only SSRF guard.
 - `get_received_document` returns each installment's `id`. `edit_payment` no longer needs `payment_id` when the document has a single installment; with several it still asks for one.
 - `edit_payment` accepts `status: reversed` (stornato) on received documents too. FIC does not document that status for received payments, so after every status change `edit_payment` reads the document back and fails if the installment does not carry the requested status.
