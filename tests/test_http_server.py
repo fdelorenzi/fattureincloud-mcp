@@ -472,13 +472,14 @@ def test_new_inbox_documents_are_polled_as_events_once_each(mcp_url, fic):
 
     name = "received_document.arrived"
     fic.pending = [{"id": 7, "type": "agyo", "subject": "old"}]
-    assert name in [e["name"] for e in rpc("events/list", {})["result"]["events"]]
+    listed = {e["name"]: e for e in rpc("events/list", {})["result"]["events"]}
+    assert "supplier" in listed[name]["payloadSchema"]["properties"]
     start = rpc("events/poll", {"name": name, "cursor": None})["result"]
     assert start["events"] == [] and start["cursor"] == "7"
     fic.pending += [{"id": 9 + i, "type": t, "subject": f"Fattura {i}", "supplier_name": "Acme"}
                     for i, t in enumerate(["agyo"] * 25 + ["mail"])]
     polled = rpc("events/poll", {"name": name, "cursor": start["cursor"]})["result"]
     assert [e["data"]["id"] for e in polled["events"]] == list(range(9, 35))
-    assert polled["events"][0]["data"]["supplier"] == "Acme"
+    assert polled["events"][0]["data"]["supplier"] == "Acme" and polled["events"][0]["timestamp"]
     assert rpc("events/poll", {"name": name, "cursor": polled["cursor"]})["result"]["events"] == []
     assert rpc("events/poll", {"name": "invoice.paid"})["error"]["message"] == "unknown event invoice.paid"

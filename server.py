@@ -4820,6 +4820,12 @@ EVENT_POLL_MS = 15 * 60 * 1000
 EVENT_PAGE_SIZE = 20
 
 
+def _payload_schema(**extra) -> dict:
+    fields = {"title": "string", "id": "integer", "supplier": "string", "date": "string",
+              "total": "number", **extra}
+    return {"type": "object", "properties": {k: {"type": t} for k, t in fields.items()}}
+
+
 def _pending_event(d) -> dict:
     return {
         "title": d.subject or d.filename or f"Documento in arrivo {d.id}",
@@ -4845,12 +4851,14 @@ EVENTS = {
         "list": received_api.list_pending_received_documents,
         "types": ("agyo", "mail"),
         "data": _pending_event,
+        "payloadSchema": _payload_schema(source="string"),
     },
     "received_document.created": {
         "description": "A purchase invoice was registered in FIC",
         "list": received_api.list_received_documents,
         "types": ("expense",),
         "data": _received_event,
+        "payloadSchema": _payload_schema(type="string", number="string"),
     },
 }
 
@@ -4879,9 +4887,10 @@ def poll_event(name: str, cursor: str | None) -> dict:
     floor = int(cursor)
     docs = sorted((d for t in spec["types"] for d in _newer_than(list_fn, t, floor)),
                   key=lambda d: d.id)
+    seen_at = datetime.now().astimezone().isoformat(timespec="seconds")
     return {
-        "events": [{"eventId": f"{name}:{d.id}", "name": name, "data": spec["data"](d)}
-                   for d in docs],
+        "events": [{"eventId": str(d.id), "name": name, "timestamp": seen_at,
+                    "data": spec["data"](d)} for d in docs],
         "cursor": str(max((d.id for d in docs), default=floor)),
         "nextPollMs": EVENT_POLL_MS,
     }
@@ -4896,7 +4905,7 @@ class EventPollParams(RequestParams):
 async def _list_events(_ctx, _params) -> dict:
     return {"events": [
         {"name": name, "description": spec["description"], "delivery": ["poll"],
-         "inputSchema": {"type": "object"}}
+         "inputSchema": {"type": "object"}, "payloadSchema": spec["payloadSchema"]}
         for name, spec in EVENTS.items()
     ]}
 
